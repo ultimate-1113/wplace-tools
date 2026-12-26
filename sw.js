@@ -1,4 +1,4 @@
-// VERSION and FILES are embedded by offline-build.js.
+// Static files, fallback documents and their headers come from offline-build.js.
 const scope = self.registration.scope;
 const prefix = "wplace-road-tools:" + scope + ":";
 const cacheName = prefix + VERSION;
@@ -11,19 +11,17 @@ const mediaTypes = {
   svg: /^image\/svg\+xml$/,
   webmanifest: /^application\/(?:manifest\+)?json$/,
 };
+for (const file of Object.keys(SHELLS)) {
+  const path = new URL(file, scope);
+  const url = file === "index.html" ? scope : path.href.slice(0, -5);
+  pages.set(path.pathname, url);
+  pages.set(new URL(url).pathname, url);
+}
 const entries = new Map();
 for (const [file, integrity] of Object.entries(FILES)) {
-  const path = new URL(file, scope);
-  let url = path.href;
-  if (file.endsWith(".html")) {
-    // Pages redirects .html requests. Fetch only its canonical static route.
-    url = file === "index.html" ? scope : url.slice(0, -5);
-    pages.set(path.pathname, url);
-    pages.set(new URL(url).pathname, url);
-  } else {
-    const extension = file.split(".").pop();
-    assets.set(url, mediaTypes[extension === "mjs" ? "js" : extension]);
-  }
+  const url = new URL(file, scope).href;
+  const extension = file.split(".").pop();
+  assets.set(url, mediaTypes[extension === "mjs" ? "js" : extension]);
   entries.set(url, integrity);
 }
 
@@ -40,7 +38,7 @@ async function download(url, integrity) {
   const type = headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
   if (
     response.status !== 200 || response.type !== "basic" || response.redirected ||
-    response.url !== url || !(assets.get(url) ?? /^text\/html$/).test(type) ||
+    response.url !== url || !assets.get(url)?.test(type) ||
     /\b(?:private|no-store)\b/i.test(headers.get("Cache-Control")) ||
     /\*|\b(?:cookie|authorization)\b/i.test(headers.get("Vary"))
   ) throw Error("Not a public static response: " + url);
@@ -52,6 +50,10 @@ async function install() {
   const responses = await Promise.all(
     Array.from(entries, async ([url, integrity]) => [url, await download(url, integrity)]),
   );
+  for (const [file, body] of Object.entries(SHELLS)) {
+    const url = pages.get(new URL(file, scope).pathname);
+    responses.push([url, new Response(body, { headers: DOCUMENT_HEADERS })]);
+  }
   const existing = await caches.has(cacheName);
   const cache = await caches.open(cacheName);
   try {
@@ -91,8 +93,14 @@ self.addEventListener("fetch", (event) => {
     key = url.href;
   }
   if (!key) return;
-  event.respondWith(
-    caches.match(key, { cacheName }).catch(() => undefined)
-      .then((response) => response || fetch(request)),
-  );
+  const cached = () => caches.match(key, { cacheName }).catch(() => undefined);
+  // Preserve online edge responses, including redirects and access checks.
+  // Only a network failure may use a document compiled into this release.
+  event.respondWith(request.mode === "navigate"
+    ? fetch(request).catch(async error => {
+        const shell = await cached();
+        if (!shell) throw error;
+        return shell;
+      })
+    : cached().then(response => response || fetch(request)));
 });

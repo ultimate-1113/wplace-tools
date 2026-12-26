@@ -26,12 +26,13 @@ async function fixture(t) {
   });
   process.chdir(dir);
   await mkdir("dist/assets/chunks", { recursive: true });
+  await copyFile(join(cwd, "_headers"), "dist/_headers");
   for (const file of ["sw.js", "manifest.webmanifest", "icon.svg"])
     await copyFile(join(cwd, file), file);
   for (const page of pages)
     await writeFile("dist/" + (page || "index") + ".html", "shell:" + page);
   for (const file of [
-    ...bundles, "_headers", "login.html", "mcp-guide.html", "mcp-tools.json",
+    ...bundles, "login.html", "mcp-guide.html", "mcp-tools.json",
     "assets/user.js", "assets/chunk-12345678.js.map",
   ])
     await writeFile("dist/" + file, file);
@@ -54,7 +55,10 @@ function worker(script, storage, failure = {}) {
     has: async (name) => storage.has(name),
     keys: async () => [...storage.keys()],
     delete: async (name) => storage.delete(name),
-    match: async (url, { cacheName }) => storage.get(cacheName)?.get(url),
+    match: async (url, { cacheName }) => {
+      const response = storage.get(cacheName)?.get(url);
+      return response?.clone?.() ?? response;
+    },
     async open(name) {
       if (!storage.has(name)) storage.set(name, new Map());
       const cache = storage.get(name);
@@ -67,14 +71,18 @@ function worker(script, storage, failure = {}) {
     },
   };
   async function fetch(url, options) {
-    if (!options) return "network";
+    if (!options) {
+      if (failure.online) return failure.online;
+      throw new TypeError("Offline");
+    }
     assert.equal(options.mode, "same-origin");
     assert.equal(options.credentials, "omit");
     assert.equal(options.redirect, "error");
     assert.equal(options.cache, "no-store");
     assert.equal(options.referrerPolicy, "no-referrer");
     const path = url.slice(scope.length);
-    const file = pages.includes(path) ? (path || "index") + ".html" : path;
+    assert.ok(!pages.includes(path), "install must not download edge-modified HTML");
+    const file = path;
     const body = await readFile("dist/" + file, "utf8");
     const digest = createHash("sha256").update(body).digest("base64");
     if (options.integrity !== "sha256-" + digest) throw Error("Integrity mismatch");
@@ -85,7 +93,7 @@ function worker(script, storage, failure = {}) {
     const headers = new Headers({ "Content-Type": types[file.split(".").pop()] });
     return { url, body, headers, type: "basic", status: 200, ...failure.response };
   }
-  runInNewContext(script, { self, URL, caches, fetch });
+  runInNewContext(script, { self, URL, caches, fetch, Response });
   return {
     lifecycle(name) {
       let result;
@@ -113,13 +121,17 @@ test("only the eight public shells, manifest, icon and hashed bundles are reusab
   const paths = [...pages, ...bundles, "manifest.webmanifest", "icon.svg"];
   assert.deepEqual([...cache.keys()].sort(), paths.map((path) => scope + path).sort());
   for (const page of pages) {
-    assert.equal((await sw.request(page)).body, "shell:" + page);
-    assert.equal((await sw.request((page || "index") + ".html")).body, "shell:" + page);
+    const response = await sw.request(page);
+    assert.match(response.headers.get("Content-Type"), /^text\/html/);
+    assert.match(response.headers.get("Content-Security-Policy"), /frame-ancestors 'none'/);
+    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+    assert.equal(await response.text(), "shell:" + page);
+    assert.equal(await (await sw.request((page || "index") + ".html")).text(), "shell:" + page);
   }
   for (const path of bundles) assert.equal((await sw.request(path, "cors")).body, path);
   const shared = await sw.request("junctionTemplates?id=irJkh26b4BwCLtlQ");
-  assert.equal(shared.url, scope + "junctionTemplates");
-  assert.equal((await sw.request("roadDesign#road=local")).url, scope + "roadDesign");
+  assert.equal(await shared.text(), "shell:junctionTemplates");
+  assert.equal(await (await sw.request("roadDesign#road=local")).text(), "shell:roadDesign");
 
   for (const path of [
     "api/templates", "api/road", "mcp", "mcp/", "login", "login.html", "unknown",
@@ -137,8 +149,20 @@ test("only the eight public shells, manifest, icon and hashed bundles are reusab
   assert.equal(sw.request(bundles[0], "cors", "GET", { Range: "bytes=0-1" }), undefined);
   assert.equal(cache.size, paths.length);
   cache.delete(scope);
-  assert.equal(await sw.request(""), "network");
+  await assert.rejects(sw.request(""), /Offline/);
   assert.equal(cache.has(scope), false);
+});
+
+test("online pages retain edge responses; only offline navigation uses the bundled shell", async t => {
+  await fixture(t);
+  const script = await generate(), storage = new Map();
+  const offline = worker(script, storage);
+  await offline.lifecycle("install");
+  for (const status of [200, 403, 503]) {
+    const online = new Response("dynamic HTML", { status });
+    assert.equal(await worker(script, storage, { online }).request("roadDesign"), online);
+  }
+  assert.equal(await (await offline.request("roadDesign")).text(), "shell:roadDesign");
 });
 
 test("version tracks static assets, headers and worker code, not MCP output", async (t) => {
@@ -176,17 +200,17 @@ test("failed updates never replace the active version; activation cleans only ou
     await assert.rejects(worker(next, storage, { response }).lifecycle("install"), /Not a public/);
   }
   await assert.rejects(worker(next, storage, { quota: true }).lifecycle("install"), /Quota/);
-  await writeFile("dist/index.html", "unexpected login page");
+  await writeFile("dist/" + bundles[0], "unexpected login page");
   await assert.rejects(worker(next, storage).lifecycle("install"), /Integrity/);
   assert.deepEqual([...storage.keys()], before);
-  assert.equal((await old.request("")).body, "shell:");
+  assert.equal(await (await old.request("")).text(), "shell:");
 
-  await writeFile("dist/index.html", "new");
+  await writeFile("dist/" + bundles[0], bundles[0]);
   const current = worker(next, storage);
   await current.lifecycle("install");
-  assert.equal((await old.request("")).body, "shell:");
+  assert.equal(await (await old.request("")).text(), "shell:");
   await current.lifecycle("activate");
-  assert.equal((await current.request("")).body, "new");
+  assert.equal(await (await current.request("")).text(), "new");
   assert.ok(storage.has("another-app"));
   assert.equal(storage.has(before[1]), false);
   assert.equal(storage.size, 2);
