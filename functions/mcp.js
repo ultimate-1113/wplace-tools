@@ -6,8 +6,9 @@ import {
 import { z } from "zod";
 import * as core from "../utils.js";
 import { generateRoad } from "../road.js";
+import { prepareDrawing, readDrawing } from "../server/road-spec.js";
 import { palette } from "../palette.js";
-import { catalog, get, share } from "../server/storage.js";
+import { catalogPage, get, share } from "../server/storage.js";
 import { LIMIT } from "../template.js";
 import { guardSubmission } from "../server/submission.js";
 import { neutralSource } from "../neutral.js";
@@ -170,8 +171,8 @@ export function server(db, origin, guard) {
     edgeColor: swatch.optional(),
   };
   tool("generate_road", "道路作図・プレビュー・ダウンロード", road, (p) => {
-    const file = generateRoad(p),
-      spec = encodeURIComponent(JSON.stringify(p)),
+    const { spec, params } = prepareDrawing(p);
+    const file = generateRoad(params),
       base = origin + "/api/road?spec=" + spec;
     return {
       width: file.image.width,
@@ -187,13 +188,7 @@ export function server(db, origin, guard) {
     new ResourceTemplate("road://drawing/{format}/{spec}", { list: undefined }),
     {},
     async (uri, { format, spec }) => {
-      const t = generateRoad(
-        JSON.parse(
-          typeof spec === "string" && spec.startsWith("{")
-            ? spec
-            : decodeURIComponent(spec),
-        ),
-      );
+      const t = generateRoad(readDrawing(spec));
       return {
         contents: [
           format === "png"
@@ -215,10 +210,9 @@ export function server(db, origin, guard) {
     q: z.string().max(256).optional(),
     official: z.boolean().optional(),
     limit: z.number().int().min(1).max(100).default(50),
+    cursor: z.string().min(1).max(2304).optional().describe("前の応答の nextCursor。検索条件は同じまま offset なしで指定"),
     offset: z.number().int().nonnegative().default(0),
-  }, async p => ({
-    templates: await catalog(db, p),
-  }));
+  }, p => catalogPage(db, p));
   m.registerResource(
     "shared-template",
     new ResourceTemplate("road://shared/{id}/{format}", { list: undefined }),

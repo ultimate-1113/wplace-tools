@@ -52,6 +52,21 @@ export function base64url(bytes) {
     .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
+export function pngResponse(dataUrl) {
+  const encoded = dataUrl.slice("data:image/png;base64,".length);
+  let bytes;
+  if (Uint8Array.fromBase64) {
+    bytes = Uint8Array.fromBase64(encoded);
+  } else {
+    const binary = atob(encoded);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  }
+  return new Response(bytes, {
+    headers: { "Content-Type": "image/png", "X-Content-Type-Options": "nosniff" },
+  });
+}
+
 export async function digest(text) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
 }

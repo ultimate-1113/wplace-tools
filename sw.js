@@ -25,15 +25,11 @@ for (const [file, integrity] of Object.entries(FILES)) {
   entries.set(url, integrity);
 }
 
-async function download(url, integrity) {
-  const response = await fetch(url, {
-    mode: "same-origin",
-    credentials: "omit",
-    redirect: "error",
-    cache: "no-store",
-    referrerPolicy: "no-referrer",
-    integrity,
-  });
+function isVersionCache(name) {
+  return name.startsWith(prefix) && /^[a-f0-9]{64}$/.test(name.slice(prefix.length));
+}
+
+function validate(url, response) {
   const headers = response.headers;
   const type = headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
   if (
@@ -45,16 +41,49 @@ async function download(url, integrity) {
   return response;
 }
 
+async function download(url, integrity, cache) {
+  return validate(url, await fetch(url, {
+    mode: "same-origin",
+    credentials: "omit",
+    redirect: "error",
+    cache,
+    referrerPolicy: "no-referrer",
+    integrity,
+  }));
+}
+
+async function asset(url, integrity, previous) {
+  if (previous) {
+    try {
+      const response = await caches.match(url, { cacheName: previous });
+      if (response) {
+        // Cache Storage is writable by the page. Never trust a URL or a cache name alone.
+        validate(url, response);
+        const hash = await crypto.subtle.digest("SHA-256", await response.clone().arrayBuffer());
+        if ("sha256-" + btoa(String.fromCharCode(...new Uint8Array(hash))) === integrity)
+          return response;
+      }
+    } catch {
+      // An unreadable or invalid entry is a miss, not a reason to modify the old cache.
+    }
+  }
+  // The opening page may have already fetched this file. Fetch enforces SRI
+  // even on HTTP cache hits; a miss or stale digest gets one clean network fetch.
+  return download(url, integrity, "only-if-cached")
+    .catch(() => download(url, integrity, "no-store"));
+}
+
 async function install() {
-  // Fetch checks each digest before we write anything, including on mixed deploys.
+  const names = await caches.keys();
+  const previous = names.reverse().find(isVersionCache);
   const responses = await Promise.all(
-    Array.from(entries, async ([url, integrity]) => [url, await download(url, integrity)]),
+    Array.from(entries, async ([url, integrity]) => [url, await asset(url, integrity, previous)]),
   );
   for (const [file, body] of Object.entries(SHELLS)) {
     const url = pages.get(new URL(file, scope).pathname);
     responses.push([url, new Response(body, { headers: DOCUMENT_HEADERS })]);
   }
-  const existing = await caches.has(cacheName);
+  const existing = names.includes(cacheName);
   const cache = await caches.open(cacheName);
   try {
     await Promise.all(responses.map(([url, response]) => cache.put(url, response)));
@@ -70,8 +99,7 @@ async function activate() {
   // No skipWaiting: keep old chunks available until the last old tab closes.
   await self.clients.claim();
   for (const name of await caches.keys()) {
-    if (name === cacheName || !name.startsWith(prefix)) continue;
-    if (/^[a-f0-9]{64}$/.test(name.slice(prefix.length))) await caches.delete(name);
+    if (name !== cacheName && isVersionCache(name)) await caches.delete(name);
   }
 }
 

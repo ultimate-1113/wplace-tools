@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { crc32, deflateSync } from "node:zlib";
+import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { generateRoad } from "../road.js";
 import { parseTemplate, LIMIT } from "../template.js";
 import { SCALE, toWplaceURL } from "../utils.js";
@@ -9,8 +9,8 @@ import { importPng } from "../editor.js";
 import { readFrame, toTemplate } from "../editor-png.js";
 import { loadPublic, templateId, splitFiles } from "../editor-io.js";
 import {
-  boundsOf, checkSize, crop, differences, drawLine, gaps, histogram, history,
-  merge, offsetFor, rectOf, replaceColor, splitRects, transform, unevenEdges,
+  beginStroke, boundsOf, checkSize, crop, differences, drawLine, gaps, histogram, history,
+  merge, offsetFor, rectOf, replaceColor, splitRects, strokeStats, transform, unevenEdges,
 } from "../editor-core.js";
 
 const sql = readFileSync(new URL("../migrations/0002_official_roundabout.sql", import.meta.url), "utf8");
@@ -68,6 +68,38 @@ test("transparent pixels, black, off-palette colors and partial alpha are distin
     assert.equal(placed.name, "半透明");
     assert.equal(placed.schemaVersion, "1");
     assert.deepEqual(await readFrame(placed), { ...f, x: SCALE / 2 - 1, y: SCALE / 2 - 1 });
+  }
+});
+
+test("indexed PNG packs odd rows MSB first at every palette cutoff, then falls back to RGBA", async () => {
+  for (const [n, depth] of [[0, 1], [1, 1], [2, 2], [3, 2], [4, 4], [15, 4], [16, 8],
+    [255, 8], [256, 8], [4097, 8]]) {
+    const colors = Array.from({ length: n }, (_, i) => 0x81234500 + 256 * i + (i % 2 ? 255 : 1));
+    const palette = [0, ...colors], width = 17;
+    const data = Array.from({ length: width * (Math.ceil(n / width) + 2) },
+      (_, i) => palette[i % palette.length]);
+    const frame = image(width, data), stats = histogram(frame);
+    assert.deepEqual([...stats.colors], colors);
+    assert.equal(stats.total, data.filter(Boolean).length);
+    assert.equal(stats.partial, data.filter(c => (c & 255) === 1).length);
+    const output = await toTemplate(road, frame, stats);
+    const png = bytes(output);
+    assert.equal(png[24], depth);
+    assert.equal(png[25], n < 256 ? 3 : 6);
+    assert.deepEqual(await readFrame(output), frame);
+    if (n >= 256) continue;
+    const idat = png.indexOf("IDAT");
+    const rows = inflateSync(png.subarray(idat + 4, idat + 4 + png.readUInt32BE(idat - 4)));
+    const stride = Math.ceil(width * depth / 8) + 1;
+    assert.equal(rows.length, stride * frame.height);
+    for (let y = 0; y < frame.height; y++) {
+      assert.equal(rows[y * stride], 0);
+      const bits = [...rows.subarray(y * stride + 1, (y + 1) * stride)]
+        .map(b => b.toString(2).padStart(8, "0")).join("");
+      const expected = data.slice(y * width, (y + 1) * width)
+        .map(c => palette.indexOf(c).toString(2).padStart(depth, "0")).join("");
+      assert.equal(bits, expected.padEnd(bits.length, "0"));
+    }
   }
 });
 
@@ -181,6 +213,83 @@ test("undo/redo keeps snapshots bounded and drops the old branch on edit", () =>
   assert.equal(h.canRedo, false);
 });
 
+test("stroke rollback, palette deltas, flips, merges and full snapshots share reversible history", async () => {
+  const base = image(64, Array.from({ length: 64 }, (_, i) => [0, 0x12345601, 0x123456ff, 255][i % 4]));
+  const entry = async (frame, stats = histogram(frame)) =>
+    ({ frame, stats, template: await toTemplate(road, frame, stats) });
+  const h = history(await entry(base)), expected = [base.pixels.slice()];
+  const at = x => ({ x, y: 0 });
+  const preview = beginStroke(base, 0xff000080, "both");
+  preview.draw(at(0), at(40));
+  preview.reset();
+  assert.deepEqual(base.pixels, expected[0]);
+  preview.draw(at(1), at(2));
+  preview.reset();
+  assert.deepEqual(base.pixels, expected[0]);
+  assert.equal(preview.finish(), undefined);
+
+  async function paint(x, end, color) {
+    const { frame, stats } = h.current;
+    const stroke = beginStroke(frame, color, "x");
+    stroke.draw(at(x), at(end));
+    stroke.draw(at(end), at(x));
+    const patch = stroke.finish();
+    const next = strokeStats(frame, stats, patch.changes);
+    assert.deepEqual(next, histogram(frame));
+    h.push(await entry(frame, next), patch);
+    expected.push(frame.pixels.slice());
+    return patch;
+  }
+  async function bulk(frame) {
+    h.push(await entry(frame));
+    expected.push(frame.pixels.slice());
+  }
+  assert.equal((await paint(1, 1, 0)).changes.length, 4);
+  await bulk(transform(h.current.frame, "flipX"));
+  await paint(0, 2, 0xfedcba03);
+  assert.ok((await paint(0, 63, 0xffffffff)).snapshot);
+  await paint(2, 5, 0);
+  await bulk(merge(h.current.frame, image(2, [0, 0x12345601]), { x: -1, y: 0 }));
+  await paint(0, 1, 255);
+  async function check(i) {
+    const { frame, stats, template } = h.current;
+    assert.deepEqual(frame.pixels, expected[i]);
+    assert.deepEqual(stats, histogram(frame));
+    assert.deepEqual(await readFrame(template), frame);
+  }
+  for (let i = expected.length - 2; i >= 0; i--) {
+    h.undo();
+    await check(i);
+  }
+  for (let i = 1; i < expected.length; i++) {
+    h.redo();
+    await check(i);
+  }
+  h.undo();
+  await paint(0, 1, 0x12345601);
+  assert.equal(h.canRedo, false);
+});
+
+test("32 single-cell edits on a large image reuse one pixel buffer within the history budget", () => {
+  const pixels = new Uint32Array(2005 * 2005);
+  const frame = { width: 2005, height: 2005, x: 0, y: 0, pixels };
+  const h = history({ frame, template: road });
+  for (let x = 0; x < 32; x++) {
+    const stroke = beginStroke(frame, 0xabcdef01);
+    stroke.draw({ x, y: 0 }, { x, y: 0 });
+    const patch = stroke.finish();
+    assert.equal(patch.changes.byteLength, 8);
+    h.push({ frame, template: road }, patch);
+  }
+  for (let x = 31; x >= 0; x--) {
+    assert.ok(h.canUndo);
+    h.undo();
+    assert.equal(h.current.frame.pixels, pixels);
+    assert.equal(pixels[x], 0);
+  }
+  assert.equal(h.canUndo, false);
+});
+
 test("mod1000 and mod4000 split both axes into parseable distinct overlays with no missing cells", async () => {
   const f = image(3, [1, 2, 0, 4, 5, 6, 7, 8, 9], 3999, 3998);
   for (const mod of [1000, 4000]) {
@@ -260,7 +369,11 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
     const { mountEditor } = await import("/editor.js");
     window.changes = [];
     const host = document.querySelector("#host");
-    const setup = () => mountEditor(host, template, next => window.changes.push(next));
+    const setup = () => mountEditor(host, template, next => {
+      if (host.querySelector('[data-id="png"]').href !== next.image.dataUrl)
+        throw Error("download not ready at onChange");
+      window.changes.push(next);
+    });
     const old = setup();
     window.cleanup = setup();
     old();
@@ -272,19 +385,41 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
   assert.match(await el("total").innerText(), /2,073/);
   await el("color").selectOption(String(255));
   const canvas = el("canvas");
+  await canvas.scrollIntoViewIfNeeded();
+  const box = await canvas.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await canvas.press("Escape");
+  await page.mouse.up();
+  assert.equal(await changes(), 0);
+  await page.evaluate(() => {
+    window.originalCompression = window.CompressionStream;
+    window.CompressionStream = class { constructor() { throw Error("compression failed"); } };
+  });
+  await canvas.click();
+  await ready();
+  assert.match(await page.locator(".we-status").innerText(), /compression failed/);
+  assert.equal(await changes(), 0);
+  assert.equal(await el("png").getAttribute("href"), official.image.dataUrl);
+  assert.ok(await el("undo").isDisabled());
+  await page.evaluate(() => { window.CompressionStream = window.originalCompression; });
   await canvas.click();
   await ready();
   assert.equal(await changes(), 1);
   assert.match(await el("total").innerText(), /3 色・合計 2,073/);
   const painted = await readFrame(await page.evaluate(() => window.changes[0]));
   assert.equal(painted.pixels[48 * 97 + 48], 255);
+  await page.locator(".wp-editor summary").evaluateAll(items => items.forEach(el => el.parentElement.open = true));
+  await el("diff").click();
+  await ready();
+  assert.match(await el("description").innerText(), /色変更（橙）1 px/);
+  await el("back").click();
   await el("undo").click();
   assert.deepEqual(await page.evaluate(() => window.changes.at(-1)), official);
   await el("redo").click();
   await el("cw").click();
   await ready();
   assert.equal(await changes(), 4);
-  await page.locator(".wp-editor summary").evaluateAll(items => items.forEach(el => el.parentElement.open = true));
   const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
   assert.ok(await fits());
   await el("diff").click();
@@ -322,8 +457,8 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
   await page.setViewportSize({ width: 1024, height: 800 });
   await page.emulateMedia({ colorScheme: "light" });
   assert.ok(await fits());
-  const thin = image(3000, Array(15000).fill(0));
-  thin.pixels.fill(255, 3000, 6000);
+  const thin = image(3000, new Uint32Array(3000 * 201));
+  thin.pixels.fill(255, 3000 * 100, 3000 * 101);
   await page.evaluate(async template => {
     const { mountEditor } = await import("/editor.js");
     window.cleanup = mountEditor(document.querySelector("#host"), template, next => window.changes.push(next));
@@ -334,12 +469,26 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
     const pixels = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
     return pixels.some((v, i) => i % 4 === 3 && v === 255);
   });
+  const rendered = () => canvas.evaluate(c => new Promise(resolve =>
+    requestAnimationFrame(() => resolve(c.toDataURL()))));
+  const before = await rendered();
+  await el("symmetry").selectOption("y");
+  const view = await canvas.boundingBox();
+  await canvas.click({ position: { x: view.width / 2, y: view.height / 2 - 8 } });
+  await ready();
+  const partial = await rendered();
+  assert.notEqual(partial, before);
+  await el("fit").click();
+  assert.equal(await rendered(), partial);
+  await el("undo").click();
+  assert.equal(await rendered(), before);
+  assert.equal(await changes(), 7);
   await page.evaluate(() => {
     document.querySelector('[data-id="cw"]').click();
     window.cleanup();
   });
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
-  assert.equal(await changes(), 5);
+  assert.equal(await changes(), 7);
   assert.equal(await page.locator("#host > *").count(), 0);
   assert.deepEqual(errors, []);
 });

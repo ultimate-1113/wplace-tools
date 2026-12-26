@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { inflateSync } from "node:zlib";
 import { generateRoad } from "../road.js";
+import { point } from "../road-geometry.js";
 import { parseTemplate } from "../template.js";
 import { SCALE, llzToWorldPixel, toWplaceURL, worldToLatLng } from "../utils.js";
 
@@ -47,6 +48,25 @@ function picture(params) {
   return { pixel, components, bounds, rows, image };
 }
 
+test("point copies validated world pixels and still floors URL coordinates", () => {
+  for (const p of [{ x: 0, y: SCALE - 1 }, { x: SCALE - 1, y: 0 }]) {
+    const copy = point(p);
+    assert.deepEqual(copy, p);
+    assert.notEqual(copy, p);
+  }
+  for (const v of [-1, SCALE, 1.5, NaN, Infinity, "5", null, undefined]) {
+    assert.throws(() => point({ x: v, y: 0 }));
+    assert.throws(() => point({ x: 0, y: v }));
+  }
+  const start = at(-19, 3), end = at(7, -11);
+  assert.deepEqual(point(start), { x: origin - 19, y: origin + 3 });
+  const p = { kind: "line", start, end, width: 6, spacing: 13 };
+  const url = generateRoad(p);
+  const pixels = generateRoad({ ...p, start: point(start), end: point(end) });
+  assert.deepEqual(pixels.image, url.image);
+  assert.deepEqual(pixels.bounds, url.bounds);
+});
+
 test("line floors URL coordinates and includes both endpoints in either direction", () => {
   const p = { kind: "line", start: at(-5, 2), end: at(10, 2), ...thin };
   const { image, bounds, pixel } = picture(p);
@@ -82,6 +102,31 @@ test("diagonal cross-sections have exactly width + overlap pixels", () => {
         const section = Array.from({ length: 21 }, (_, y) => pixel(10, sign * y));
         assert.equal(section.filter(Boolean).length, width + overlap);
       }
+    }
+  }
+});
+
+test("a right angle keeps exact Manhattan borders across row bands", () => {
+  const points = [at(-140, 0), center, at(0, 160)];
+  for (const [width, edge] of [[2, 1], [5, 0], [66, 33], [127, 3], [128, 4]]) {
+    const { image, rows } = picture({ kind: "polyline", points, corner: "sharp", width, edge });
+    assert.equal(image.width, 140 + width);
+    assert.equal(image.height, 160 + width);
+    const half = Math.floor(width / 2), reach = Math.floor((width - 1) / 2);
+    const extra = width % 2 === 0 ? 1 : 0;
+    for (let j = 0; j < image.height; j++) {
+      const y = j - half;
+      const expected = Buffer.alloc(image.width);
+      for (let i = 0; i < image.width; i++) {
+        const x = i - half - 140;
+        // Distance to the union of the horizontal and vertical seed strips.
+        const horizontal = Math.max(-140 - x, 0, x) + Math.max(-extra - y, 0, y);
+        const vertical = Math.max(-extra - x, 0, x) + Math.max(-y, 0, y - 160);
+        const d = Math.min(horizontal, vertical);
+        expected[i] = d > reach ? 0 : d > reach - edge ? 2 : 1;
+      }
+      const start = j * (image.width + 1) + 1;
+      assert.deepEqual(rows.subarray(start, start + image.width), expected, `width ${width}, y ${y}`);
     }
   }
 });

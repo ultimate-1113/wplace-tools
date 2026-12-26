@@ -15,7 +15,43 @@ const cell = (x, y) => toPixelCenterURL(1024000 + x, 1024000 + y);
 const action = id => page.locator('[data-id="' + id + '"]');
 const file = () => page.locator("#download").evaluate(async a => (await fetch(a.href)).json());
 const official = "irJkh26b4BwCLtlQ";
+async function checkPagination() {
+  const p = await browser.newPage({ serviceWorkers: "block" });
+  p.setDefaultTimeout(6000);
+  await p.route(/^https:/, route => route.abort());
+  const seen = [];
+  await p.route("**/api/templates?*", async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const cursor = params.get("cursor");
+    seen.push([params.get("limit"), params.has("offset"), cursor, params.get("official")]);
+    const second = !!cursor;
+    const json = second ? [{ id: "0123456789abcdef", name: "Page two" }]
+      : [{ id: official, name: "Page one", official: true }];
+    await route.fulfill({ json, headers: second || params.has("official") ? {} : { "X-Next-Cursor": "next-key" } });
+  });
+  await p.goto(host + "/junctionTemplates");
+  await p.click("#next");
+  await p.locator("#catalog").getByText("Page two").waitFor();
+  assert.ok(await p.isDisabled("#next"));
+  await p.click("#prev");
+  await p.locator("#catalog").getByText("Page one").waitFor();
+  await p.click("#next");
+  await p.locator("#catalog").getByText("Page two").waitFor();
+  await p.check("#officialOnly");
+  await p.locator("#catalog").getByText("Page one").waitFor();
+  assert.ok(await p.isHidden("#pager"));
+  assert.deepEqual(seen, [
+    ["12", false, null, null], ["12", false, "next-key", null],
+    ["12", false, null, null], ["12", false, "next-key", null], ["12", false, null, "1"],
+  ]);
+  const png = p.waitForResponse(r => r.url().endsWith(official + "?format=png"));
+  await p.check("#thumbnails");
+  assert.equal((await png).headers()["content-type"], "image/png");
+  await p.waitForFunction(() => document.querySelector("#catalog img")?.naturalWidth === 97);
+  await p.close();
+}
 try {
+  await checkPagination();
   const requests = [];
   page.on("request", r => {
     const path = new URL(r.url()).pathname;

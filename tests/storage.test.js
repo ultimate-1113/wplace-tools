@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { catalog, get, share } from "../server/storage.js";
+import { catalog, catalogPage, get, share } from "../server/storage.js";
 import { guardSubmission } from "../server/submission.js";
 import { onRequest as templates } from "../functions/api/templates/[[id]].js";
 import { onRequest as auth } from "../functions/api/auth/[action].js";
@@ -94,6 +94,50 @@ test("catalog: literal search, official first, pagination, ids are a public-only
   for (const query of ["official=x", "limit=101", "limit=0", "offset=-1", "offset=1.2",
     "ids=bad", "ids=" + Array(51).fill(first), "q=" + "a".repeat(257)])
     assert.equal((await call("templates?" + query)).status, 400, query);
+});
+
+test("catalog cursor crosses official boundary, duplicate names and removed rows", async t => {
+  const { DB, sql, call, source } = setup(t);
+  const name = "合流 %_ &/+- 道路";
+  for (let i = 0; i < 9; i++) {
+    const id = await share(DB, source(name) + " ".repeat(i), uuid(), true);
+    if (i < 3) sql.prepare("UPDATE templates SET official=1 WHERE id=?").run(id);
+    if (i === 4) sql.prepare("UPDATE templates SET state='hidden' WHERE id=?").run(id);
+  }
+  await share(DB, source(name), uuid(), false);
+  const q = "%_";
+  const expected = await catalog(DB, { q });
+  assert.equal(expected.length, 8);
+  const page = async (cursor, only = false) => {
+    const params = new URLSearchParams({ limit: 2, q, official: only });
+    if (cursor) params.set("cursor", cursor);
+    const r = await call("templates?" + params);
+    assert.equal(r.status, 200);
+    return { items: await r.json(), next: r.headers.get("X-Next-Cursor") };
+  };
+  const first = await page();
+  const second = await page(first.next);
+  const third = await page(second.next);
+  const fourth = await page(third.next);
+  assert.equal(fourth.next, null);
+  assert.deepEqual([...first.items, ...second.items, ...third.items, ...fourth.items], expected);
+  assert.deepEqual(await page(first.next, true), { items: [expected[2]], next: null });
+  assert.deepEqual((await catalogPage(DB, { q, offset: 2, limit: 2 })).nextCursor, second.next);
+  sql.prepare("UPDATE templates SET state='hidden' WHERE id=?").run(second.items.at(-1).id);
+  assert.deepEqual(await page(second.next), third);
+  for (const invalid of ["", "!", "e30", "a".repeat(2305), second.next + "&offset=1",
+    second.next + "&ids=" + official, second.next + "&official=1"]) {
+    assert.equal((await call("templates?cursor=" + invalid)).status, 400);
+  }
+});
+
+test("PNG requests contain image bytes only and preserve the original download", async t => {
+  const { call, original } = setup(t);
+  const r = await call("templates/" + official + "?format=png");
+  assert.equal(r.headers.get("Content-Type"), "image/png");
+  assert.deepEqual(Buffer.from(await r.arrayBuffer()),
+    Buffer.from(JSON.parse(original).image.dataUrl.split(",")[1], "base64"));
+  assert.equal(await (await call("templates/" + official)).text(), original);
 });
 
 test("0008 preserves live limits and single-use tokens, and bounds each cleanup", async t => {
@@ -445,6 +489,7 @@ test("reports, owner/admin checks, official protection and tombstones apply to a
   assert.deepEqual(await items("reports", admin), []);
   assert.deepEqual(await catalog(DB, { ids: [id] }), []);
   assert.equal((await call("templates/" + id)).status, 404);
+  assert.equal((await call("templates/" + id + "?format=png")).status, 404);
   await assert.rejects(get(DB, id), { status: 404 });
   assert.equal((await act("report", id)).status, 404);
   assert.equal((await submit(body, { "Idempotency-Key": key })).status, 409);

@@ -1,5 +1,5 @@
-import { catalog, getTemplate, share } from "../../../server/storage.js";
-import { errorResponse, readText } from "../../../server/http.js";
+import { catalogPage, getTemplate, share } from "../../../server/storage.js";
+import { errorResponse, pngResponse, readText } from "../../../server/http.js";
 import { mutationUser } from "../../../server/auth.js";
 import { guardSubmission } from "../../../server/submission.js";
 import { LIMIT } from "../../../template.js";
@@ -11,9 +11,13 @@ export async function onRequest({ request, params, env }) {
       if (!id) {
         const options = Object.fromEntries(query);
         if (query.has("ids")) options.ids = options.ids === "" ? [] : options.ids.split(",");
-        return Response.json(await catalog(env.DB, options));
+        const { templates, nextCursor } = await catalogPage(env.DB, options);
+        return Response.json(templates, {
+          headers: nextCursor ? { "X-Next-Cursor": nextCursor } : {},
+        });
       }
       const { source, official } = await getTemplate(env.DB, id);
+      if (query.get("format") === "png") return pngResponse(JSON.parse(source).image.dataUrl);
       return new Response(source, {
         headers: {
           "Content-Type": "application/json; charset=utf-8",

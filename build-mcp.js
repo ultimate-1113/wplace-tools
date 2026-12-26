@@ -24,6 +24,8 @@ export async function buildGuide(css) {
       <p>クライアントで tools/list を取得し、tools/call にツール名と引数を渡してください。</p>
       <pre>{"name":"generate_road","arguments":{"kind":"circle","radius":50,"center":"https://wplace.live/?lat=0&amp;lng=0"}}</pre>
       <p>直線には start と end、連続道路には points と corner、ジャンクションには center と radius を指定します。角度は真北から時計回りです。</p>
+      <p>作図リンクは地点 URL ではなくマスの座標を含みます。リンクを渡した相手は位置を確認できます。</p>
+      <p>list_templates の次ページは nextCursor の値を cursor に渡し、検索条件を維持して offset を省きます。nextCursor が null なら最終ページです。</p>
       <p>upload_template は一覧に公開、share_template はリンク限定です。source は .wplace の全文（1.5 MBまで）。requestKey は投稿ごとに UUID を作り、再送時のみ同じ値を使います。公開時に hideLocation を指定すると緯度・経度 0 付近に移します。</p>
       <p lang="en">Use Streamable HTTP at /mcp. List tools with tools/list. upload_template publishes to the catalog; share_template creates an unlisted link.</p>
       <a href="./mcp-tools.json">JSON</a></section>

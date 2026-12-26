@@ -52,7 +52,6 @@ function worker(script, storage, failure = {}) {
     addEventListener(name, handler) { handlers[name] = handler; },
   };
   const caches = {
-    has: async (name) => storage.has(name),
     keys: async () => [...storage.keys()],
     delete: async (name) => storage.delete(name),
     match: async (url, { cacheName }) => {
@@ -78,12 +77,18 @@ function worker(script, storage, failure = {}) {
     assert.equal(options.mode, "same-origin");
     assert.equal(options.credentials, "omit");
     assert.equal(options.redirect, "error");
-    assert.equal(options.cache, "no-store");
     assert.equal(options.referrerPolicy, "no-referrer");
-    const path = url.slice(scope.length);
-    assert.ok(!pages.includes(path), "install must not download edge-modified HTML");
-    const file = path;
-    const body = await readFile("dist/" + file, "utf8");
+    const file = url.slice(scope.length);
+    assert.ok(!pages.includes(file), "install must not download edge-modified HTML");
+    let body;
+    if (options.cache === "only-if-cached") {
+      body = failure.http?.get(file);
+      if (body === undefined) throw new TypeError("HTTP cache miss");
+    } else {
+      assert.equal(options.cache, "no-store");
+      failure.downloads?.push(file);
+      body = await readFile("dist/" + file, "utf8");
+    }
     const digest = createHash("sha256").update(body).digest("base64");
     if (options.integrity !== "sha256-" + digest) throw Error("Integrity mismatch");
     const types = {
@@ -91,9 +96,14 @@ function worker(script, storage, failure = {}) {
       webmanifest: "application/manifest+json", svg: "image/svg+xml",
     };
     const headers = new Headers({ "Content-Type": types[file.split(".").pop()] });
-    return { url, body, headers, type: "basic", status: 200, ...failure.response };
+    return {
+      url, body, headers, type: "basic", status: 200,
+      clone() { return { ...this }; },
+      async arrayBuffer() { return Buffer.from(this.body); },
+      ...failure.response,
+    };
   }
-  runInNewContext(script, { self, URL, caches, fetch, Response });
+  runInNewContext(script, { self, URL, caches, fetch, Response, crypto, btoa });
   return {
     lifecycle(name) {
       let result;
@@ -180,6 +190,39 @@ test("version tracks static assets, headers and worker code, not MCP output", as
   }
 });
 
+test("only verified HTTP hits and same-scope cache entries avoid network transfers", async t => {
+  await fixture(t);
+  const storage = new Map(), downloads = [];
+  const http = new Map([[bundles[0], bundles[0]], [bundles[1], "stale"]]);
+  const old = worker(await generate(), storage, { downloads, http });
+  await old.lifecycle("install");
+  assert.deepEqual(downloads.sort(), [...bundles.slice(1), "icon.svg", "manifest.webmanifest"].sort());
+
+  downloads.length = 0;
+  await writeFile("dist/index.html", "new HTML");
+  const next = await generate();
+  await worker(next, storage, { downloads }).lifecycle("install");
+  assert.deepEqual(downloads, []);
+  assert.equal(await (await old.request("")).text(), "shell:");
+
+  const [name] = storage.keys();
+  const cache = storage.get(name);
+  const latest = [...storage.values()].at(-1);
+  storage.set(name.replace(scope, scope + "other/"), new Map(cache));
+  storage.set(name + ":foreign", new Map(cache));
+  latest.get(scope + bundles[0]).body = "tampered";
+  latest.get(scope + bundles[1]).headers = new Headers({ "Content-Type": "text/javascript", Vary: "Cookie" });
+  latest.delete(scope + bundles[2]);
+  latest.get(scope + bundles[3]).arrayBuffer = async () => { throw Error("unreadable"); };
+  await writeFile("icon.svg", "new icon");
+  const current = worker(await generate(), storage, { downloads });
+  await current.lifecycle("install");
+  assert.deepEqual(downloads.sort(), [...bundles, "icon.svg"].sort());
+  assert.equal((await current.request("icon.svg", "cors")).body, "new icon");
+  assert.equal((await old.request(bundles[0], "cors")).body, bundles[0]);
+  for (const path of bundles) assert.equal((await current.request(path, "cors")).body, path);
+});
+
 test("failed updates never replace the active version; activation cleans only our old cache", async (t) => {
   await fixture(t);
   const storage = new Map([["another-app", new Map()]]);
@@ -191,6 +234,7 @@ test("failed updates never replace the active version; activation cleans only ou
   const before = [...storage.keys()];
 
   await writeFile("dist/index.html", "new");
+  await writeFile("dist/" + bundles[0], "new CSS");
   const next = await generate();
   assert.notEqual(script, next);
   for (const response of [
@@ -205,9 +249,11 @@ test("failed updates never replace the active version; activation cleans only ou
   assert.deepEqual([...storage.keys()], before);
   assert.equal(await (await old.request("")).text(), "shell:");
 
-  await writeFile("dist/" + bundles[0], bundles[0]);
+  await writeFile("dist/" + bundles[0], "new CSS");
   const current = worker(next, storage);
   await current.lifecycle("install");
+  assert.equal((await old.request(bundles[0], "cors")).body, bundles[0]);
+  assert.equal((await current.request(bundles[0], "cors")).body, "new CSS");
   assert.equal(await (await old.request("")).text(), "shell:");
   await current.lifecycle("activate");
   assert.equal(await (await current.request("")).text(), "new");

@@ -1,22 +1,24 @@
-import { drawLine, inside, pixelAt } from "./editor-core.js";
+import { beginStroke, inside, pixelAt } from "./editor-core.js";
 
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 
 // A nearest-neighbor sample can miss an entire one-cell road at fit zoom.
 // Project occupied cells instead, scanning only the visible part of each image.
-function paintSmall(buffer, frame, diff, marks, ox, oy, scale) {
+function paintSmall(buffer, frame, diff, marks, ox, oy, scale, first, end) {
   const { width, height, data } = buffer;
-  data.fill(0);
+  first = clamp(first, 0, height);
+  end = clamp(end, 0, height);
+  data.fill(0, first * width * 4, end * width * 4);
   const out = new DataView(data.buffer);
   function project(image, removed) {
     const dx = image.x - frame.x, dy = image.y - frame.y;
     const left = Math.max(0, Math.ceil(-ox / scale) - dx);
     const right = Math.min(image.width, Math.ceil((width - ox) / scale) - dx);
-    const top = Math.max(0, Math.ceil(-oy / scale) - dy);
-    const bottom = Math.min(image.height, Math.ceil((height - oy) / scale) - dy);
+    const top = Math.max(0, Math.floor((first - oy) / scale) - dy);
+    const bottom = Math.min(image.height, Math.floor((end - oy) / scale) + 1 - dy);
     for (let y = top; y < bottom; y++) {
       const row = Math.floor(oy + (y + dy) * scale) * width;
-      if (row < 0 || row >= width * height) continue;
+      if (row < first * width || row >= end * width) continue;
       for (let x = left; x < right; x++) {
         const i = y * image.width + x;
         let c = image.pixels[i];
@@ -45,7 +47,7 @@ function paintSmall(buffer, frame, diff, marks, ox, oy, scale) {
 export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }) {
   const ctx = canvas.getContext("2d");
   const on = (event, handler) => canvas.addEventListener(event, handler, { signal });
-  let frame, diff, marks, anchor, drag, buffer, animation;
+  let frame, diff, marks, anchor, drag, buffer, animation, firstRow, endRow;
   let cx, cy, scale, fitScale, fitted = true;
   const left = () => Math.round(canvas.width / 2 - cx * scale);
   const top = () => Math.round(canvas.height / 2 - cy * scale);
@@ -66,18 +68,17 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     animation = 0;
     if (!frame || !canvas.width || !canvas.height) return;
     const { width: w, height: h } = canvas;
-    const source = drag?.draft || frame;
     const ox = left(), oy = top();
     const dx = diff ? frame.x - diff.x : 0, dy = diff ? frame.y - diff.y : 0;
     // Render the viewport only. No world-sized or zoom-sized Canvas allocations.
     buffer ??= ctx.createImageData(w, h);
     const bytes = buffer.data;
-    if (scale < 1) paintSmall(buffer, source, diff, marks, ox, oy, scale);
+    if (scale < 1) paintSmall(buffer, frame, diff, marks, ox, oy, scale, firstRow, endRow);
     else for (let py = 0, i = 0; py < h; py++) {
       const y = Math.floor((py - oy) / scale);
       for (let px = 0; px < w; px++, i += 4) {
         const x = Math.floor((px - ox) / scale);
-        let c = pixelAt(source, x, y);
+        let c = pixelAt(frame, x, y);
         if (diff) {
           const old = pixelAt(diff, x + dx, y + dy);
           if (old !== c) c = !old ? 0x06b6a4ff : !c ? 0xf14360ff : 0xffa813ff;
@@ -122,7 +123,9 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     }
   }
 
-  function render() {
+  function render(first = 0, end = canvas.height) {
+    firstRow = animation ? Math.min(firstRow, first) : first;
+    endRow = animation ? Math.max(endRow, end) : end;
     if (!animation) animation = requestAnimationFrame(paint);
   }
 
@@ -174,19 +177,32 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     at.y = clamp(at.y, 0, frame.height - 1);
     if (drag.last && drag.last.x === at.x && drag.last.y === at.y) return;
     const line = drag.mode === "line";
-    if (line && drag.last) drag.draft.pixels.set(frame.pixels);
+    if (line && drag.last) drag.stroke.reset();
     const from = line ? drag.start : drag.last || at;
-    const changed = drawLine(drag.draft, from, at, drag.color, drag.symmetry);
-    drag.changed = changed || (!line && drag.changed);
+    drag.stroke.draw(from, at);
+    // Reproject complete display rows: erasing a road can reveal another
+    // cell in the same screen pixel. Include the previous line preview.
+    let min = Math.min(from.y, at.y, drag.last?.y ?? at.y);
+    let max = Math.max(from.y, at.y, drag.last?.y ?? at.y);
+    if (drag.mirrorY) {
+      min = Math.min(min, frame.height - 1 - max);
+      max = frame.height - 1 - min;
+    }
     drag.last = at;
-    render();
+    const oy = top();
+    render(Math.floor(oy + min * scale), Math.floor(oy + max * scale) + 1);
+  }
+
+  function release() {
+    const id = drag.id;
+    drag = null;
+    if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
   }
 
   function cancel() {
     if (!drag) return;
-    const id = drag.id;
-    drag = null;
-    if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    drag.stroke?.reset();
+    release();
     render();
   }
 
@@ -200,7 +216,9 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     } else {
       if (!inside(frame, at)) return;
       if (config.mode === "pick" || config.mode === "anchor") return pick(at);
-      drag = { ...config, start: at, id: e.pointerId, draft: { ...frame, pixels: frame.pixels.slice() } };
+      drag = { mode: config.mode, start: at, id: e.pointerId,
+        mirrorY: ["y", "both", "point"].includes(config.symmetry),
+        stroke: beginStroke(frame, config.color, config.symmetry) };
     }
     canvas.setPointerCapture(e.pointerId);
     move(e);
@@ -210,9 +228,10 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
   on("pointerup", e => {
     if (drag?.id !== e.pointerId) return;
     move(e);
-    const stroke = drag;
-    cancel();
-    if (stroke.changed) commit(stroke.draft);
+    const { stroke } = drag;
+    release();
+    const patch = stroke?.finish();
+    if (patch) commit(stroke, patch);
   });
   for (const event of ["pointercancel", "lostpointercapture"])
     on(event, e => { if (e.pointerId === drag?.id) cancel(); });

@@ -2,7 +2,8 @@ const el = id => document.getElementById(id);
 const catalog = el("catalog");
 const current = new URLSearchParams(location.search).get("id");
 const pageSize = 12;
-let offset = 0, pending, observer, timer, opened;
+let page = 0, pending, observer, timer, opened;
+const starts = [null];
 
 function readList(key) {
   try {
@@ -74,8 +75,7 @@ async function thumbnail(id, signal) {
     const image = (await opened)?.image;
     if (image) return image;
   }
-  const response = await fetch("/api/templates/" + id, { signal });
-  if (response.ok) return (await response.json()).image?.dataUrl;
+  if (!signal.aborted) return "/api/templates/" + id + "?format=png";
 }
 
 function updateImages() {
@@ -89,7 +89,7 @@ function updateImages() {
       target.dataset.loading = "1";
       thumbnail(target.parentElement.dataset.id, signal)
         .then(src => {
-          if (!signal.aborted && src?.startsWith("data:image/png;base64,")) target.src = src;
+          if (!signal.aborted && src) target.src = src;
         }).catch(() => { /* Names stay usable without thumbnails. */ })
         .finally(() => { delete target.dataset.loading; });
     }
@@ -112,37 +112,47 @@ export function initCatalog(initial) {
   loadCatalog();
 }
 
-export async function loadCatalog() {
+export async function loadCatalog(targetPage = page) {
   pending?.abort();
   observer?.disconnect();
   pending = new AbortController();
   const { signal } = pending;
   catalog.setAttribute("aria-busy", "true");
+  el("prev").disabled = el("next").disabled = true;
   const scope = el("scope").value;
   const ids = scope === "all" ? null : readList(scope);
   const params = new URLSearchParams({
-    q: el("search").value.trim(), limit: ids ? 50 : pageSize + 1, offset: ids ? 0 : offset,
+    q: el("search").value.trim(), limit: ids ? 50 : pageSize,
   });
   if (el("officialOnly").checked) params.set("official", "1");
   if (ids) params.set("ids", ids.join(","));
+  else if (starts[targetPage]) params.set("cursor", starts[targetPage]);
   try {
-    let items = [];
+    let items = [], nextCursor;
     if (!ids || ids.length) {
       const response = await fetch("/api/templates?" + params, { signal });
       if (!response.ok) throw Error();
+      nextCursor = response.headers.get("X-Next-Cursor");
       items = await response.json();
     }
     if (signal.aborted) return;
-    if (ids) items = items.sort((a,b) => ids.indexOf(a.id) - ids.indexOf(b.id)).slice(offset);
+    page = targetPage;
+    if (ids) {
+      items = items.sort((a,b) => ids.indexOf(a.id) - ids.indexOf(b.id)).slice(page * pageSize);
+    } else {
+      starts.length = page + 1;
+      if (nextCursor) starts.push(nextCursor);
+    }
+    const more = ids ? items.length > pageSize : !!nextCursor;
     const favorites = readList("favorites");
     const rows = items.slice(0, pageSize).map(item => createRow(item, favorites));
     catalog.replaceChildren(...(rows.length ? rows : ["登録されているテンプレートはありません。"]));
     catalog.scrollTop = 0;
     updateImages();
-    el("prev").disabled = !offset;
-    el("next").disabled = items.length <= pageSize;
-    el("pageNo").value = 1 + offset / pageSize;
-    el("pager").hidden = !offset && items.length <= pageSize;
+    el("prev").disabled = !page;
+    el("next").disabled = !more;
+    el("pageNo").value = page + 1;
+    el("pager").hidden = !page && !more;
   } catch {
     if (!signal.aborted) {
       catalog.textContent = "一覧を取得できません";
@@ -155,7 +165,8 @@ export async function loadCatalog() {
 
 function reload() {
   clearTimeout(timer);
-  offset = 0;
+  page = 0;
+  starts.length = 1;
   loadCatalog();
 }
 el("search").oninput = () => {
@@ -164,5 +175,5 @@ el("search").oninput = () => {
 };
 el("scope").onchange = el("officialOnly").onchange = reload;
 el("thumbnails").onchange = updateImages;
-el("prev").onclick = () => { offset = Math.max(0, offset - pageSize); loadCatalog(); };
-el("next").onclick = () => { offset += pageSize; loadCatalog(); };
+el("prev").onclick = () => loadCatalog(page - 1);
+el("next").onclick = () => loadCatalog(page + 1);

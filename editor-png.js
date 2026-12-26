@@ -1,6 +1,6 @@
 import { LIMIT, parseTemplate } from "./template.js";
 import { SCALE } from "./utils.js";
-import { boundsOf, checkSize, rectOf, sameRect } from "./editor-core.js";
+import { boundsOf, cachedColorIndex, checkSize, rectOf, sameRect } from "./editor-core.js";
 
 const prefix = "data:image/png;base64,";
 const signature = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
@@ -11,11 +11,21 @@ const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
 
 function crc32(bytes) {
   let n = 0xffffffff;
-  for (const b of bytes) n = crcTable[(n ^ b) & 255] ^ (n >>> 8);
+  for (let i = 0; i < bytes.length; i++) n = crcTable[(n ^ bytes[i]) & 255] ^ (n >>> 8);
   return ~n >>> 0;
 }
 
 function dataUrl(parts) {
+  if (Uint8Array.prototype.toBase64) {
+    if (parts.length === 1) return prefix + parts[0].toBase64();
+    const png = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
+    let pos = 0;
+    for (const part of parts) {
+      png.set(part, pos);
+      pos += part.length;
+    }
+    return prefix + png.toBase64();
+  }
   let binary = "";
   for (const bytes of parts)
     for (let i = 0; i < bytes.length; i += 8192)
@@ -33,18 +43,41 @@ function chunk(name, bytes) {
   return result;
 }
 
+function indexedRows({ width, height, pixels }, ids, depth) {
+  const stride = 1 + Math.ceil(width * depth / 8);
+  const rows = new Uint8Array(stride * height);
+  // Index zero, filter bytes and end-of-row padding are already transparent/zero.
+  const index = cachedColorIndex(color => ids.get(color));
+  let last = 0, id = 0;
+  for (let y = 0, i = 0; y < height; y++) {
+    const row = y * stride + 1, start = i, end = start + width;
+    while (i < end) {
+      const color = pixels[i++];
+      if (!color) continue;
+      if (color !== last) {
+        last = color;
+        id = index(color);
+      }
+      const bit = (i - start - 1) * depth;
+      rows[row + (bit >>> 3)] |= id << (8 - depth - (bit & 7));
+    }
+  }
+  return rows;
+}
+
 // Avoid Canvas's premultiplied-alpha round trip, even for nearly invisible colors.
 async function encode(frame, stats) {
   const { width, height, pixels } = frame;
-  const indexed = stats && stats.colors.length < 256;
+  const size = stats ? stats.colors.length + 1 : Infinity;
+  const indexed = size <= 256;
+  const depth = size <= 2 ? 1 : size <= 4 ? 2 : size <= 16 ? 4 : 8;
   const header = new Uint8Array(13);
   const view = new DataView(header.buffer);
   view.setUint32(0, width);
   view.setUint32(4, height);
-  header.set([8, indexed ? 3 : 6], 8);
+  header.set([depth, indexed ? 3 : 6], 8);
   const parts = [signature, chunk("IHDR", header)];
-  const stride = width * (indexed ? 1 : 4) + 1;
-  const rows = new Uint8Array(stride * height);
+  let rows;
   if (indexed) {
     const rgb = [0, 0, 0], alpha = [0], ids = new Map([[0, 0]]);
     for (const c of stats.colors) {
@@ -53,15 +86,20 @@ async function encode(frame, stats) {
       alpha.push(c & 255);
     }
     parts.push(chunk("PLTE", Uint8Array.from(rgb)), chunk("tRNS", Uint8Array.from(alpha)));
-    for (let y = 0; y < height; y++)
-      for (let x = 0; x < width; x++) rows[y * stride + 1 + x] = ids.get(pixels[y * width + x]);
+    rows = indexedRows(frame, ids, depth);
   } else {
+    const stride = width * 4 + 1;
+    rows = new Uint8Array(stride * height);
     const out = new DataView(rows.buffer);
     for (let y = 0; y < height; y++)
       for (let x = 0; x < width; x++) out.setUint32(y * stride + 1 + x * 4, pixels[y * width + x]);
   }
-  const stream = new Blob([rows]).stream().pipeThrough(new CompressionStream("deflate"));
-  const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
+  const stream = new CompressionStream("deflate");
+  const writer = stream.writable.getWriter();
+  const [buffer] = await Promise.all([
+    new Response(stream.readable).arrayBuffer(), writer.write(rows), writer.close(),
+  ]);
+  const compressed = new Uint8Array(buffer);
   if (compressed.length * 4 / 3 > LIMIT) throw Error("編集後の .wplace が 1.5 MB を超えます");
   return dataUrl([...parts, chunk("IDAT", compressed), chunk("IEND", new Uint8Array())]);
 }

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readdir, readFile } from "node:fs/promises";
-import { share, catalog } from "../server/storage.js";
+import { share, catalog, catalogPage } from "../server/storage.js";
 import { guardSubmission } from "../server/submission.js";
 import { LIMIT } from "../template.js";
 
@@ -82,6 +82,15 @@ try {
   await measure("cleanup", () => guardSubmission(new Request("https://example.test/", {
     headers: { "CF-Connecting-IP": "192.0.2.1" },
   }), { DB: db }));
+  await DB.prepare(`WITH RECURSIVE seq(i) AS (
+      VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+    INSERT INTO templates(id,request_key,name,source,listed)
+    SELECT printf('%016d',i),printf(':%016d',i),printf('road-%05d',i),'{}',1 FROM seq`).run();
+  const { nextCursor } = await catalogPage(DB, { offset: 8988, limit: 12 });
+  const byOffset = await measure("offset9000", () => catalogPage(db, { offset: 9000, limit: 12 }));
+  const byCursor = await measure("cursor9000", () => catalogPage(db, { cursor: nextCursor, limit: 12 }));
+  assert.deepEqual(byCursor, byOffset);
+  assert.ok(results.cursor9000.read < 50, "cursor should seek, not scan earlier pages");
   console.table(results);
 } finally {
   await dispose();

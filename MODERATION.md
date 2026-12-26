@@ -58,7 +58,9 @@ Secret は [Pages の暗号化されたバインディング](https://developers
 
 ## API と保存期間
 
-- `GET /api/templates` と `catalog(db, options)` は `{id,name,official}` の配列。公式優先、次に名前、ID 順。公開中のものにだけ条件を AND 適用する。名前 `q` は最大256文字の部分一致。ASCII の大文字小文字は区別せず、`%` と `_` は文字どおり。正規化やあいまい検索はしない。`official=1` または `true` で公式のみ。`limit` は1～100（既定50）、`offset` は0以上（既定0）。`ids` は16文字の ID の配列、REST ではカンマ区切り、最大50件。空配列・`?ids=` なら0件。指定順にはならない。ページをまたいで投稿が変わると重複や欠落があり得る。
+- `GET /api/templates` と `catalog(db, options)` は `{id,name,official}` の配列。公式優先、次に名前、ID 順。公開中のものにだけ条件を AND 適用する。名前 `q` は最大256文字の部分一致。ASCII の大文字小文字は区別せず、`%` と `_` は文字どおり。正規化やあいまい検索はしない。`official=1` または `true` で公式のみ。`limit` は1～100（既定50）、`offset` は0以上（既定0）。`ids` は16文字の ID の配列、REST ではカンマ区切り、最大50件。空配列・`?ids=` なら0件。指定順にはならない。
+- 次ページは `X-Next-Cursor`（MCP は `nextCursor`）を同じ検索条件の `cursor` に渡す。`ids` または正の `offset` との併用は不可。カーソルはページ末尾の並び順を表し、閲覧権限や一覧のスナップショットではない。公式区分や名前の変更で順序が変わる場合は先頭から取得し直す。
+- `GET /api/templates/<ID>?format=png` は画像だけを返す。元ファイルと同様に有効状態を毎回確認し、非公開・削除済みなら404。HTTP キャッシュや Service Worker には保存しない。
 - `POST /api/templates` はリンク限定、`?listed=1` は公開。UTF-8 で1,500,000バイトまで。`Idempotency-Key` にはリクエストごとに新しい UUID を指定し、同じ投稿の再送時だけ使い回す。新規キーの SHA-256 を `template_retries` に24時間保存する。期限内に異なる内容や公開区分で再送すると409。期限後も同じ本文・公開区分なら同じ内容由来 ID。旧 `template_requests` と従来の `templates.request_key` は維持する。
 - サイト・REST・MCP の投稿は、同じ Pages の `CF-Connecting-IP` ごとに固定の1分枠で計20回。通報は別枠で5回、ログイン開始は10回。再送や検証失敗も枠を使う。REST は429と `Retry-After`（秒）、MCP はツールエラー。IP ヘッダーがない環境は共通枠。転送ヘッダーを信頼しない。共有回線では同じ枠になり、IP の切替や分境界での集中は防げない。[Cloudflare の IP ヘッダー仕様](https://developers.cloudflare.com/fundamentals/reference/http-headers/#cf-connecting-ip)
 - MCP ではリクエストごとに `await guardSubmission(request, env, listed, token)` を `share` の前に呼ぶ。ヘッダーを使う場合は第4引数を省略する。MCP は匿名。ブラウザは `await submissionHeaders(listed)` の返り値を投稿ヘッダーにマージする。

@@ -10,6 +10,15 @@ export function number(v, min, max, label) {
 }
 
 export function point(url) {
+  if (url !== null && typeof url === "object" && !(url instanceof URL)) {
+    const { x, y } = url;
+    if (!Number.isInteger(x) || !Number.isInteger(y))
+      throw Error("画素座標は整数で指定してください");
+    return {
+      x: number(x, 0, SCALE - 1, "経度"),
+      y: number(y, 0, SCALE - 1, "緯度"),
+    };
+  }
   const { lat, lng } = parseWplaceURL(url);
   number(lat, -90, 90, "緯度");
   const { worldX, worldY } = llzToWorldPixel(lat, lng);

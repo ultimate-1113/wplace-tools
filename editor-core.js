@@ -1,6 +1,7 @@
 import { MOD_TILE, MOD_CHUNK, SCALE, llzToWorldPixel, worldToLatLng } from "./utils.js";
 
 const MAX_PIXELS = 4194304;
+export const MAX_CACHED_COLORS = 4096;
 
 export function checkSize(width, height) {
   if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= SCALE) ||
@@ -28,8 +29,68 @@ export function sameRect(a, b) {
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
+// Cache frequent RGBA lookups without assuming a fixed palette. A collision
+// only costs another lookup: always compare the full color, including alpha.
+export function cachedColorIndex(lookup) {
+  const keys = new Uint32Array(256), values = new Uint16Array(256);
+  return color => {
+    const slot = Math.imul(color, 0x9e3779b1) >>> 24;
+    if (keys[slot] !== color) {
+      keys[slot] = color;
+      values[slot] = lookup(color);
+    }
+    return values[slot];
+  };
+}
+
 // Straight RGBA, most significant byte first. All fully transparent pixels are zero.
 export function histogram({ pixels }) {
+  const ids = new Map(), counts = new Uint32Array(Math.min(pixels.length, MAX_CACHED_COLORS));
+  const index = cachedColorIndex(color => {
+    if (!ids.has(color)) ids.set(color, ids.size);
+    return ids.get(color);
+  });
+  for (let i = 0; i < pixels.length;) {
+    const start = i, color = pixels[i++];
+    while (i < pixels.length && pixels[i] === color) i++;
+    if (!color) continue;
+    const id = index(color);
+    // Bound Map overhead for photographic inputs with many distinct RGBA values.
+    if (id >= MAX_CACHED_COLORS) return sortedHistogram(pixels);
+    counts[id] += i - start;
+  }
+  return colorStats(ids.keys(), color => counts[ids.get(color)]);
+}
+
+function colorStats(keys, count) {
+  const colors = Uint32Array.from(keys).sort();
+  const counts = new Uint32Array(colors.length);
+  let total = 0, partial = 0;
+  for (let i = 0; i < colors.length; i++) {
+    counts[i] = count(colors[i]);
+    total += counts[i];
+    if ((colors[i] & 255) !== 255) partial += counts[i];
+  }
+  return { total, partial, colors, counts };
+}
+
+export function strokeStats(frame, stats, changes) {
+  if (!changes || !stats || stats.colors.length > MAX_CACHED_COLORS) return histogram(frame);
+  const counts = new Map();
+  for (let i = 0; i < stats.colors.length; i++) counts.set(stats.colors[i], stats.counts[i]);
+  for (let i = 0; i < changes.length; i += 2) {
+    const from = changes[i + 1], to = frame.pixels[changes[i]];
+    if (from) {
+      const left = counts.get(from) - 1;
+      if (left) counts.set(from, left);
+      else counts.delete(from);
+    }
+    if (to) counts.set(to, (counts.get(to) || 0) + 1);
+  }
+  return colorStats(counts.keys(), color => counts.get(color));
+}
+
+function sortedHistogram(pixels) {
   const sorted = pixels.slice().sort();
   let total = 0, size = 0, partial = 0;
   for (let i = 0; i < sorted.length; i++) {
@@ -75,7 +136,10 @@ export function transform(frame, op) {
 
 export function replaceColor(frame, from, to) {
   if (from === to || !frame.pixels.includes(from)) return frame;
-  return { ...frame, pixels: frame.pixels.map(c => c === from ? to : c) };
+  const pixels = frame.pixels.slice();
+  for (let i = 0; i < pixels.length; i++)
+    if (pixels[i] === from) pixels[i] = to;
+  return { ...frame, pixels };
 }
 
 export function inside({ width, height }, { x, y }) {
@@ -83,7 +147,7 @@ export function inside({ width, height }, { x, y }) {
 }
 
 // Only the in-progress stroke is mutable. Interpolate skipped pointer samples.
-export function drawLine(frame, start, end, color, symmetry) {
+export function drawLine(frame, start, end, color, symmetry, record) {
   if (!inside(frame, start) || !inside(frame, end)) return false;
   const { width, height, pixels } = frame;
   const dx = end.x - start.x, dy = end.y - start.y;
@@ -91,7 +155,9 @@ export function drawLine(frame, start, end, color, symmetry) {
   let changed = false;
   function put(x, y) {
     const i = y * width + x;
-    if (pixels[i] !== color) changed = true;
+    if (pixels[i] === color) return;
+    record?.(i, pixels[i]);
+    changed = true;
     pixels[i] = color;
   }
   for (let i = 0; i <= steps; i++) {
@@ -103,6 +169,50 @@ export function drawLine(frame, start, end, color, symmetry) {
     if (symmetry === "point" || symmetry === "both") put(rx, ry);
   }
   return changed;
+}
+
+// A stroke paints one color, so revisiting a cell never records it twice.
+// Swap the old and new values to reuse the same patch for undo and redo.
+function swapPixels(pixels, changes) {
+  for (let i = 0; i < changes.length; i += 2) {
+    const index = changes[i], old = pixels[index];
+    pixels[index] = changes[i + 1];
+    changes[i + 1] = old;
+  }
+}
+
+export function beginStroke(frame, color, symmetry) {
+  const { pixels } = frame;
+  let data = new Uint32Array(32), used = 0, snapshot;
+  function record(index, old) {
+    if (snapshot) return;
+    if (used === data.length) {
+      // Switch to a full before-image rather than growing a patch indefinitely.
+      if (used >= Math.min(pixels.length, 131072)) {
+        snapshot = { ...frame, pixels: pixels.slice() };
+        swapPixels(snapshot.pixels, data);
+        return;
+      }
+      const larger = new Uint32Array(used * 2);
+      larger.set(data);
+      data = larger;
+    }
+    data[used++] = index;
+    data[used++] = old;
+  }
+  return {
+    draw(from, to) { drawLine(frame, from, to, color, symmetry, record); },
+    reset() {
+      if (snapshot) pixels.set(snapshot.pixels);
+      else swapPixels(pixels, data.subarray(0, used));
+      snapshot = undefined;
+      used = 0;
+    },
+    finish() {
+      if (snapshot) return { snapshot };
+      if (used) return { changes: data.slice(0, used) };
+    },
+  };
 }
 
 export function offsetFor(base, layer, mode, a, b) {
@@ -252,27 +362,35 @@ export function crop(frame, rect) {
 export function history(initial) {
   const past = [], future = [];
   let current = initial;
-  const cost = entry => entry.frame.pixels.byteLength + entry.template.image.dataUrl.length * 2;
+  const cost = ({ entry, changes }) => (changes || entry.frame.pixels).byteLength +
+    entry.template.image.dataUrl.length * 2 + (entry.stats?.colors.byteLength || 0) * 2;
+  function save(changes, snapshot) {
+    // Patches always apply to the live buffer, even across a full snapshot.
+    const entry = changes || snapshot ? { ...current, frame: snapshot } : current;
+    return { entry, changes };
+  }
+  function travel(from, to) {
+    if (!from.length) return;
+    const { entry, changes } = from.pop();
+    to.push(save(changes));
+    if (changes) {
+      entry.frame = current.frame;
+      swapPixels(entry.frame.pixels, changes);
+    }
+    current = entry;
+  }
   return {
     get current() { return current; },
     get canUndo() { return past.length > 0; },
     get canRedo() { return future.length > 0; },
-    push(entry) {
+    push(entry, { changes, snapshot } = {}) {
       future.length = 0;
-      past.push(current);
+      past.push(save(changes, snapshot));
       current = entry;
       let bytes = past.reduce((sum, item) => sum + cost(item), 0);
       while (past.length > 32 || bytes > 40 * 1024 * 1024) bytes -= cost(past.shift());
     },
-    undo() {
-      if (!past.length) return;
-      future.push(current);
-      current = past.pop();
-    },
-    redo() {
-      if (!future.length) return;
-      past.push(current);
-      current = future.pop();
-    },
+    undo() { travel(past, future); },
+    redo() { travel(future, past); },
   };
 }

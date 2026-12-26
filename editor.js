@@ -1,7 +1,7 @@
 import { parseTemplate } from "./template.js";
 import {
-  differences, gaps, histogram, history, merge, mergeRect, offsetFor, pixelAt,
-  replaceColor, sameRect, transform, unevenEdges,
+  MAX_CACHED_COLORS, differences, gaps, histogram, history, merge, mergeRect, offsetFor, pixelAt,
+  replaceColor, sameRect, strokeStats, transform, unevenEdges,
 } from "./editor-core.js";
 import { readFrame, toTemplate } from "./editor-png.js";
 import { fileStem, loadFile, loadPublic, splitFiles } from "./editor-io.js";
@@ -11,6 +11,11 @@ import { createView } from "./editor-canvas.js";
 export { importPng } from "./editor-png.js";
 
 const mounts = new WeakMap();
+
+function historyEntry(frame, template, stats) {
+  // Cache small palettes for undo/redo, not two large arrays for every photo.
+  return { frame, template, stats: stats.colors.length <= MAX_CACHED_COLORS ? stats : undefined };
+}
 
 export function mountEditor(container, template, onChange) {
   mounts.get(container)?.();
@@ -31,7 +36,7 @@ export function mountEditor(container, template, onChange) {
     ui.status.classList.toggle("we-error", error);
   }
 
-  async function run(message, action) {
+  async function run(message, action, immediate = false) {
     if (busy || signal.aborted) return;
     busy = true;
     main.cancel();
@@ -40,7 +45,7 @@ export function mountEditor(container, template, onChange) {
     ui.root.setAttribute("aria-busy", "true");
     status(message);
     try {
-      await new Promise(resolve => setTimeout(resolve, 0));
+      if (!immediate) await new Promise(resolve => setTimeout(resolve, 0));
       signal.throwIfAborted();
       const result = await action();
       if (!signal.aborted) status(result || "");
@@ -80,7 +85,7 @@ export function mountEditor(container, template, onChange) {
         ui.tool.value = "pen";
       }
     },
-    commit: draft => commit(() => draft),
+    commit: (stroke, patch) => commit(null, { stroke, patch }),
     hover(at) {
       ui.coordinates.textContent = at ? "X " + at.x + " / Y " + at.y : "左上 (0, 0)";
     },
@@ -127,7 +132,7 @@ export function mountEditor(container, template, onChange) {
     urls.length = 0;
   }
 
-  function refresh(stats, fit) {
+  function refresh(stats, fit, painted = false) {
     const { template: current, frame: image } = historyState.current;
     clearFiles();
     ui.undo.disabled = !historyState.canUndo;
@@ -136,29 +141,40 @@ export function mountEditor(container, template, onChange) {
     ui.png.href = current.image.dataUrl;
     ui.png.download = fileStem(current) + ".png";
     colors.update(stats);
+    if (painted) return;
     edit(fit);
     if (layer) layout();
   }
 
-  function commit(create, merged = false) {
+  function commit(create, { merged, stroke, patch } = {}) {
     return run("編集を反映中…", async () => {
-      const before = frame(), next = create(before);
-      if (next === before) return "変更はありません";
-      const stats = histogram(next);
-      const output = await toTemplate(historyState.current.template, next, stats);
-      signal.throwIfAborted();
-      historyState.push({ frame: next, template: output });
+      const before = frame(), next = stroke ? before : create(before);
+      if (!stroke && next === before) return "変更はありません";
+      let stats, output;
+      try {
+        stats = strokeStats(next, historyState.current.stats, patch?.changes);
+        output = await toTemplate(historyState.current.template, next, stats);
+        signal.throwIfAborted();
+      } catch (err) {
+        if (stroke && !signal.aborted) {
+          stroke.reset();
+          edit();
+        }
+        throw err;
+      }
+      historyState.push(historyEntry(next, output, stats), patch);
       if (merged) removeLayer();
-      refresh(stats, !sameRect(before, next) || merged ? true : undefined);
+      refresh(stats, !sameRect(before, next) || merged ? true : undefined, !!stroke);
       onChange(output);
-    });
+    }, !!stroke);
   }
 
   function travel(direction) {
     if (!historyState || busy || (direction === "undo" ? !historyState.canUndo : !historyState.canRedo)) return;
+    main.cancel();
     const before = frame();
     historyState[direction]();
-    refresh(histogram(frame()), !sameRect(before, frame()) ? true : undefined);
+    refresh(historyState.current.stats || histogram(frame()), !sameRect(before, frame()) ? true : undefined);
     status("");
     onChange(historyState.current.template);
   }
@@ -250,14 +266,18 @@ export function mountEditor(container, template, onChange) {
     }
   };
   ui.preview.onclick = () => {
+    main.cancel();
     preview = merge(frame(), layer, offset(), ui.order.value === "below");
     display("preview", "合成プレビュー（未確定）");
     main.show(preview, { fit: true });
     scroll();
   };
-  ui.confirm.onclick = () => commit(() => preview, true);
+  ui.confirm.onclick = () => commit(() => preview, { merged: true });
 
-  ui.diff.onclick = () => run("差分を計算中…", () => {
+  ui.diff.onclick = () => run("差分を計算中…", async () => {
+    // The working buffer is mutable. Only decode a separate baseline on demand.
+    initial ??= await readFrame(template, signal);
+    signal.throwIfAborted();
     const { added, removed, changed } = differences(initial, frame());
     display("diff", "追加（青緑）" + format(added) + " / 削除（赤）" + format(removed) +
       " / 色変更（橙）" + format(changed) + " px");
@@ -334,10 +354,10 @@ export function mountEditor(container, template, onChange) {
     parseTemplate(JSON.stringify(template));
     const image = await readFrame(template, signal);
     signal.throwIfAborted();
-    initial = image;
-    historyState = history({ frame: image, template });
+    const stats = histogram(image);
+    historyState = history(historyEntry(image, template, stats));
     ui.field.hidden = false;
-    refresh(histogram(initial), true);
+    refresh(stats, true);
   });
   return cleanup;
 }

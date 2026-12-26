@@ -1,5 +1,6 @@
 import { parseTemplate } from "../template.js";
 import { digest, hash, HttpError } from "./http.js";
+import { decodeJSON, encodeJSON } from "./encoding.js";
 
 export function validId(id) {
   return typeof id === "string" && /^[a-zA-Z0-9_-]{16}$/.test(id);
@@ -16,7 +17,21 @@ export function pageNumber(value, min, max = Number.MAX_SAFE_INTEGER) {
   return value;
 }
 
-export async function catalog(db, { q = "", official = false, limit = 50, offset = 0, ids } = {}) {
+function readCursor(cursor) {
+  try {
+    if (typeof cursor !== "string" || cursor.length > 2304) throw Error();
+    const tuple = decodeJSON(cursor);
+    if (!Array.isArray(tuple) || tuple.length !== 3) throw Error();
+    const [flag, name, id] = tuple;
+    if (![0, 1].includes(flag) || typeof name !== "string" || name.length > 256 || !validId(id))
+      throw Error();
+    return { flag, name, id };
+  } catch {
+    throw new HttpError(400, "ページの指定を確認してください");
+  }
+}
+
+export async function catalogPage(db, { q = "", official = false, limit = 50, offset = 0, ids, cursor } = {}) {
   limit = pageNumber(limit, 1, 100);
   offset = pageNumber(offset, 0);
   if (typeof q !== "string" || q.length > 256 || q.includes("\0") ||
@@ -24,7 +39,10 @@ export async function catalog(db, { q = "", official = false, limit = 50, offset
     throw new HttpError(400, "検索条件を確認してください");
   const where = ["state='active'", "(official=1 OR listed=1)"];
   const values = [];
-  if ([true, 1, "1", "true"].includes(official)) where.push("official=1");
+  const onlyOfficial = [true, 1, "1", "true"].includes(official);
+  const after = cursor === undefined ? null : readCursor(cursor);
+  if (after && (offset || ids !== undefined || (onlyOfficial && !after.flag)))
+    throw new HttpError(400, "ページの指定を確認してください");
   if (q) {
     where.push("instr(lower(name),lower(?))>0");
     values.push(q);
@@ -32,14 +50,34 @@ export async function catalog(db, { q = "", official = false, limit = 50, offset
   if (ids !== undefined) {
     if (!Array.isArray(ids) || ids.length > 50 || !ids.every(validId))
       throw new HttpError(400, "テンプレートIDは50件以内で指定してください");
-    if (!ids.length) return [];
+    if (!ids.length) return { templates: [], nextCursor: null };
     where.push(`id IN (${ids.map(() => "?").join(",")})`);
     values.push(...ids);
   }
-  const { results } = await db.prepare(`SELECT id,name,official FROM templates
-    WHERE ${where.join(" AND ")} ORDER BY official DESC,name,id LIMIT ? OFFSET ?`)
-    .bind(...values, limit, offset).all().catch(storageError);
-  return results.map(row => ({ ...row, official: !!row.official }));
+  const base = "SELECT id,name,official FROM templates WHERE " + where.join(" AND ");
+  let sql = base;
+  if (after) {
+    // The official column sorts DESC, while name and id sort ASC. Seek each
+    // group separately so the index can start at the previous page's last key.
+    sql += " AND official=? AND (name,id)>(?,?)";
+    const filters = values.slice();
+    values.push(after.flag, after.name, after.id);
+    if (after.flag && !onlyOfficial) {
+      sql += " UNION ALL " + base + " AND official=0";
+      values.push(...filters);
+    }
+  } else if (onlyOfficial) sql += " AND official=1";
+  sql += " ORDER BY official DESC,name,id LIMIT ? OFFSET ?";
+  const { results } = await db.prepare(sql).bind(...values, limit + (ids ? 0 : 1), offset)
+    .all().catch(storageError);
+  const templates = results.slice(0, limit).map(row => ({ ...row, official: !!row.official }));
+  const last = templates.at(-1);
+  const nextCursor = results.length > limit ? encodeJSON([Number(last.official), last.name, last.id]) : null;
+  return { templates, nextCursor };
+}
+
+export async function catalog(db, options) {
+  return (await catalogPage(db, options)).templates;
 }
 
 export async function getTemplate(db, id) {

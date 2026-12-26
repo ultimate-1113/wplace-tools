@@ -91,6 +91,11 @@ assert.equal((await fetch(host + "/api/templates/official-roundabout")).status, 
 const saved = await call("get_template", { id: official.id });
 const filtered = await call("list_templates", { q: "ラウンド", official: true, limit: 1 });
 assert.deepEqual(filtered.templates, [official]);
+const head = await call("list_templates", { limit: 1 });
+assert.equal(head.templates[0].id, official.id);
+assert.ok(head.nextCursor);
+assert.deepEqual(await call("list_templates", { limit: 1, cursor: head.nextCursor }),
+  await call("list_templates", { limit: 1, offset: 1 }));
 const placed = await (await fetch(junction.download)).text();
 const neutral = await call("upload_template", {
   source: placed, requestKey: crypto.randomUUID(), hideLocation: true,
