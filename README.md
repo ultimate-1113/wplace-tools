@@ -1,6 +1,25 @@
 # wplace道路ツール
 
-ローカルビルドは `npm ci`、`npm test`、`npm run build` の順に実行します。Pages のビルドコマンドは `npm run build`、出力先は `dist` です。Functions はリポジトリ直下の `functions` を使用します。
+Node.js 24 で `npm ci`、`npm test`、`npm run build` の順に実行します。Pages のビルドコマンドは `npm run build`、出力先は `dist` です。Functions はリポジトリ直下の `functions` を使用します。
+
+ビルド時に各ページの HTML、JS、CSS の gzip 合計を確認します。ファイル名に内容のハッシュを含む `dist/assets/` だけを長期キャッシュし、API と MCP の応答には `no-store` を指定します。外部計測スクリプトは初期描画を優先して読み込み、共有 ID が付いたページでは読み込みません。
+
+## 使い方
+
+- 道路作図の「連続道路」は通る順に2～128件の URL を入力します。折れ点は折れ線・円弧・クロソイドから選べます。並行間隔は中心線間の距離です。ラウンドアバウト、クローバー型、トランペット型はいずれも平面の図案です。
+- 作図結果またはテンプレートの「編集・集計」で、手描き、回転、反転、色の置換、画像の合成、差分、色別集計、PNG 保存ができます。検査は線の途切れや直線の縁の凹凸の候補を示すだけで、画像は書き換えません。境界での分割はタイル（1000）またはチャンク（4000）ごとのファイル出力です。
+- 一覧に公開するのはファイル欄で選んだ原本です。編集結果を公開する場合はダウンロードして選び直します。「共有リンクを発行」は現在のプレビューの内容が対象で、リンクを知る人は誰でも取得できます。
+- 「公開時に設置地点を原点に移す」は設置範囲を緯度・経度 0 付近に変更します。作品名や埋め込み PNG は変わりません。画像の内容や PNG 内のメタデータを匿名化する機能ではありません。
+
+入力条件、言語、お気に入り、最近使った項目、作図・編集の下書きはブラウザ内に保存します。下書きは道路作図・テンプレート各1件で、次の作図・編集で上書きされます。計算・作図条件の共有 URL は `#` 以降に地点 URL などの入力を含みます。
+
+初回のキャッシュ作成後は、オフラインでも計算、作図、手元のファイルの編集ができます。一覧・共有データの取得や投稿、MCP はオンライン専用です。認証・API の応答や共有 ID 付き URL はキャッシュしません。
+
+## 座標の扱い
+
+世界座標は一辺 2,048,000 px。投影の小数部を残し、マスを求めるときだけ各軸を切り捨ててからタイル・チャンク内の座標に分解します。マスへのリンクは中心を指します。道路地図の原点や一般の緯度経度変換は丸めません。画像の配置範囲（bounds）はマス中心ではなく画像の外周です。
+
+本家で [既存の URL](https://wplace.live/?lat=25.163980434496008&lng=61.171962559277304&zoom=15&select=1) と [同じマスの別地点](https://wplace.live/?lat=25.163940359951788&lng=61.17200683593751&zoom=15&select=1) がともに `(0, 7)` を示した例を `tests/calculators.test.js` に収録しています。参考：[Caelestis の座標変換](https://github.com/mia-cx/Caelestis/blob/HEAD/apps/docs/wplace/modding/Coordinates.md)。
 
 ## D1 とプレビュー
 
@@ -11,6 +30,12 @@ npx wrangler d1 migrations apply DB --config wrangler.local.jsonc --local
 npx wrangler pages dev dist --d1 DB=local-DB
 ```
 
+ローカルサーバーを起動したまま別の端末で `node tests/mcp-local.mjs` と `node tests/browser.mjs` を実行します。後者には Chrome が必要です。両方ともテスト用テンプレートを書き込むので、`TEST_ORIGIN` にはローカルの URL だけを指定してください（既定は `http://127.0.0.1:8788`）。開発用データを分けるには上記の両コマンドに同じ `--persist-to .wrangler/catalog-test` を付けます。
+
+追加の確認は `node --test tests/offline.test.mjs`、`node tests/i18n-browser.js`、ローカル Pages 起動後に `node tests/studio-browser.mjs` と `node tests/offline-browser.mjs` を実行します。`EDITOR_BROWSER=1`、`STORAGE_BROWSER=1` を環境変数に設定すると `npm test` に Chrome での編集・投稿管理テストも含まれます。
+
+`0006_public_catalog.sql` は公開一覧の索引、`0007_moderation.sql` は投稿管理、通報、再送キー、回数制限などを追加します。デプロイ前に各環境で未適用分を順番に適用します。旧版は非公開状態を判定しないため、同じ DB に接続したままにしないでください。切り替え手順、任意の GitHub ログインと Turnstile の設定は [投稿管理の運用](MODERATION.md) を参照してください。
+
 Pages の本番とプレビューには互換フラグ `nodejs_compat` を設定します。.wplace は UTF-8 で1,500,000バイトまでです。サイトの「アップロードして一覧に公開」または MCP の `upload_template` で一般投稿できます。「共有リンクを発行」と `share_template` はリンク限定です。公式マークは運営が D1 の official を1に設定した作品にだけ付きます。
 
 ## MCP
@@ -19,7 +44,7 @@ Pages の本番とプレビューには互換フラグ `nodejs_compat` を設定
 
 道路作図では中心線の半径・緩和区間長を世界ピクセルで指定します。円弧は真北0度から時計回り、クロソイドの3点は進入・交点・退出の順です。1枚の出力は最大4,194,304画素で、世界座標の外に出る図案は入力エラーになります。縁幅は道幅に含まれます。
 
-接続先は公開ドメインの `/mcp`（Streamable HTTP）です。tools/list で入力仕様を取得できます。共有の requestKey は呼び出し側で UUID を生成し、再送時は同じ値を指定します。日時のオフセット省略時は日本時間です。
+接続先は公開ドメインの `/mcp`（Streamable HTTP）です。tools/list で入力仕様を取得できます。ビルド時に同じ仕様から `/mcp-guide` と `/mcp-tools.json` を作成します。共有の requestKey は呼び出し側で UUID を生成し、再送時は同じ値を指定します。日時のオフセット省略時は日本時間です。Turnstile を有効にすると MCP でも投稿ごとに新しい検証トークンが必要です。
 
 ## 公開切り替え
 

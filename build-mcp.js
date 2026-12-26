@@ -1,0 +1,32 @@
+import { writeFile } from "node:fs/promises";
+import { onRequest } from "./functions/mcp.js";
+
+const escape = text => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+export async function buildGuide(css) {
+  // Run the live transport locally without a network request or a database.
+  const request = new Request("https://localhost/mcp", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  const response = await onRequest({ request, env: {} });
+  const body = await response.text();
+  const { tools } = JSON.parse(body.match(/^data: (.*)$/m)?.[1] ?? body).result;
+  await writeFile("dist/mcp-tools.json", JSON.stringify({ tools }));
+  const rows = tools.map(t => `<details class="details"><summary><code>${escape(t.name)}</code> · ${escape(t.description)}</summary>
+    <pre>${escape(JSON.stringify(t.inputSchema, null, 2))}</pre></details>`).join("");
+  await writeFile("dist/mcp-guide.html", `<!doctype html>
+    <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>wplace MCP</title><link rel="stylesheet" href="./${css}">
+    <main class="app-main"><div class="container">
+      <section class="card"><a href="./">ホーム</a><h2>wplace MCP</h2>
+      <p>接続先：このサイトの <a href="./mcp">/mcp</a>（Streamable HTTP）</p>
+      <p>クライアントで tools/list を取得し、tools/call にツール名と引数を渡してください。</p>
+      <pre>{"name":"generate_road","arguments":{"kind":"circle","radius":50,"center":"https://wplace.live/?lat=0&amp;lng=0"}}</pre>
+      <p>直線には start と end、連続道路には points と corner、ジャンクションには center と radius を指定します。角度は真北から時計回りです。</p>
+      <p>upload_template は一覧に公開、share_template はリンク限定です。source は .wplace の全文（1.5 MBまで）。requestKey は投稿ごとに UUID を作り、再送時のみ同じ値を使います。公開時に hideLocation を指定すると緯度・経度 0 付近に移します。</p>
+      <p lang="en">Use Streamable HTTP at /mcp. List tools with tools/list. upload_template publishes to the catalog; share_template creates an unlisted link.</p>
+      <a href="./mcp-tools.json">JSON</a></section>
+      <section class="card">${rows}</section>
+    </div></main></html>`);
+}

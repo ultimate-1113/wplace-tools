@@ -6,45 +6,14 @@
   <meta name="description" content="2つの日付と残りペイント数から、完成予定日・進捗速度・人数換算を推定するツールです。">
   <title>wplace 完成予定日計算</title>
   <link rel="canonical" href="https://rc-tools.wplaceoki.com/finishPaint">
-  <link rel="preload" href="./style.css" as="style">
-  <link rel="stylesheet" href="./style.css">
-
-  <!-- Cloudflare Web Analytics -->
-  <script defer src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "d6bd2c0d2fca4165b0b5faa0d853c779"}'></script>
-
-  <!-- Google tag -->
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-FSQYW6S77K"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-    gtag('config', 'G-FSQYW6S77K');
-  </script>
+  <link rel="stylesheet" href="./tools.css" />
+  <script defer fetchpriority="low" src="./analytics.js"></script>
 </head>
 
 <body>
 
   <!-- ===== ヘッダー ===== -->
-  <header class="app-header">
-    <div class="header-inner">
-      <h1>完成予定日計算</h1>
-      <button id="menuBtn" class="menu-btn" aria-label="メニュー" aria-controls="menuPanel" aria-expanded="false">☰</button>
-    </div>
-  </header>
-
-  <!-- ===== メニュー ===== -->
-  <nav id="menuPanel" class="menu-panel" hidden>
-    <ul>
-      <li><a href="./">ホーム</a></li>
-      <li><a href="./ConvertUrl">地図URL変換ツール</a></li>
-      <li><a href="./urlCoordinates">URL座標変換ツール</a></li>
-      <li><a href="./planPolyline">折れ線プランナー</a></li>
-      <li><a href="./paintCalc">ペイント量計算ツール</a></li>
-      <li><a href="./finishPaint">完成予定日計算</a></li>
-      <li><a href="./roadDesign">道路作図</a></li>
-      <li><a href="./junctionTemplates">ジャンクションテンプレート</a></li>
-    </ul>
-  </nav>
+  <h1>完成予定日計算</h1>
 
   <!-- ===== メイン ===== -->
   <main class="app-main">
@@ -110,11 +79,7 @@
   </main>
 
   <!-- ===== フッター ===== -->
-  <footer class="app-footer">
-    <div class="container">
-      <p class="muted">© wplace沖ノ鳥島開発 道路公社技術部</p>
-    </div>
-  </footer>
+  <!-- site-footer -->
 
   <script type="module" src="./finishPaint.js"></script>
 </body>

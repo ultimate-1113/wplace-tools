@@ -8,6 +8,9 @@ import * as core from "../utils.js";
 import { generateRoad } from "../road.js";
 import { palette } from "../palette.js";
 import { catalog, get, share } from "../server/storage.js";
+import { LIMIT } from "../template.js";
+import { guardSubmission } from "../server/submission.js";
+import { neutralSource } from "../neutral.js";
 const point = (url) => {
   const { lat, lng } = core.parseWplaceURL(url);
   return core.llzToWorldPixel(lat, lng);
@@ -29,7 +32,7 @@ function instant(s) {
   if (!Number.isFinite(+date)) throw Error("日時形式を確認してください");
   return date;
 }
-export function server(db, origin) {
+export function server(db, origin, guard) {
   const m = new McpServer({ name: "wplace-road-tools", version: "1.0.0" });
   function tool(name, description, schema, run, readOnly = true) {
     m.registerTool(
@@ -99,7 +102,7 @@ export function server(db, origin) {
       return {
         ...plan,
         slopes: core.polylineSlopes(plan),
-        links: plan.polylineWorld.map((v) => core.toWplaceURL(v.x, v.y, 18)),
+        links: plan.polylineWorld.map((v) => core.toPixelCenterURL(v.x, v.y, 18)),
         details: core.buildDebugText(plan),
       };
     },
@@ -145,8 +148,14 @@ export function server(db, origin) {
   );
   const swatch = z.enum(Object.values(palette));
   const road = {
-    kind: z.enum(["circle", "arc", "clothoid"]),
-    radius: z.number(),
+    kind: z.enum(["circle", "arc", "clothoid", "line", "polyline", "roundabout", "cloverleaf", "trumpet"]),
+    radius: z.number().optional(),
+    points: z.array(url).min(2).max(128).optional(),
+    corner: z.enum(["sharp", "arc", "clothoid"]).optional(),
+    spacing: z.number().optional(),
+    arms: z.number().int().min(3).max(8).optional(),
+    rotation: z.number().optional(),
+    armLength: z.number().optional(),
     center: url.optional(),
     start: url.optional(),
     intersection: url.optional(),
@@ -202,8 +211,13 @@ export function server(db, origin) {
       };
     },
   );
-  tool("list_templates", "公開テンプレート一覧（official は公式マーク）", {}, async () => ({
-    templates: await catalog(db),
+  tool("list_templates", "公開テンプレート一覧（official は公式マーク）", {
+    q: z.string().max(256).optional(),
+    official: z.boolean().optional(),
+    limit: z.number().int().min(1).max(100).default(50),
+    offset: z.number().int().nonnegative().default(0),
+  }, async p => ({
+    templates: await catalog(db, p),
   }));
   m.registerResource(
     "shared-template",
@@ -227,19 +241,26 @@ export function server(db, origin) {
   tool(
     "get_template",
     "テンプレート取得",
-    { id: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/) },
+    { id: z.string().regex(/^[a-zA-Z0-9_-]{16}$/) },
     async (p) => ({
       source: await get(db, p.id),
       download: origin + "/api/templates/" + p.id,
       resources: ["png", "file"].map((f) => "road://shared/" + p.id + "/" + f),
     }),
   );
+  const submission = {
+    source: z.string().max(LIMIT),
+    requestKey: z.string().regex(/^[a-zA-Z0-9_-]{16,128}$/),
+    turnstileToken: z.string().max(2048).optional(),
+  };
   tool(
     "upload_template",
     ".wplace を一覧に公開（UTF-8 で1,500,000バイトまで）",
-    { source: z.string(), requestKey: z.string().min(16).max(128) },
+    { ...submission, hideLocation: z.boolean().default(false) },
     async (p) => {
-      const id = await share(db, p.source, p.requestKey, true);
+      await guard(true, p.turnstileToken);
+      const source = p.hideLocation ? await neutralSource(p.source) : p.source;
+      const id = await share(db, source, p.requestKey, true);
       return { id, url: origin + "/junctionTemplates?id=" + id };
     },
     false,
@@ -247,8 +268,9 @@ export function server(db, origin) {
   tool(
     "share_template",
     "共有リンクを発行",
-    { source: z.string(), requestKey: z.string().min(16).max(128) },
+    submission,
     async (p) => {
+      await guard(false, p.turnstileToken);
       const id = await share(db, p.source, p.requestKey);
       return { id, url: origin + "/junctionTemplates?id=" + id };
     },
@@ -260,5 +282,6 @@ export function onRequest({ request, env }) {
   const origin = new URL(request.url).origin;
   if (request.headers.has("Origin") && request.headers.get("Origin") !== origin)
     return new Response(null, { status: 403 });
-  return createMcpHandler(() => server(env.DB, origin)).fetch(request);
+  return createMcpHandler(() => server(env.DB, origin,
+    (listed, token) => guardSubmission(request, env, listed, token))).fetch(request);
 }

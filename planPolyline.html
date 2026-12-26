@@ -7,43 +7,13 @@
   <meta name="description" content="wplace 上の始点と終点のURLから、最適な折れ点と傾きを自動計算できる折れ線プランナーです。道路の折れ位置・チャンク座標・傾斜を算出し、wplaceで開けるリンクも生成します。">
   <title>wplace 折れ線プランナー</title>
   <link rel="canonical" href="https://rc-tools.wplaceoki.com/planPolyline">
-  <link rel="preload" href="./style.css" as="style">
-  <link rel="stylesheet" href="./style.css">
-  <!-- Cloudflare Web Analytics -->
-  <script defer src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "d6bd2c0d2fca4165b0b5faa0d853c779"}'></script>
-  <!-- End Cloudflare Web Analytics -->
-  <!-- Google tag (gtag.js) -->
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-FSQYW6S77K"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-
-    gtag('config', 'G-FSQYW6S77K');
-  </script>
+  <link rel="stylesheet" href="./tools.css" />
+  <script defer fetchpriority="low" src="./analytics.js"></script>
 </head>
 <body>
 
   <!-- ===== 固定ヘッダー ===== -->
-  <header class="app-header">
-    <div class="header-inner">
-      <h1>折れ線プランナー</h1>
-      <button id="menuBtn" class="menu-btn" aria-label="メニュー" aria-controls="menuPanel" aria-expanded="false">☰</button>
-    </div>
-  </header>
-  
-    <nav id="menuPanel" class="menu-panel" hidden>
-      <ul>
-        <li><a href="./">ホーム</a></li>
-        <li><a href="./ConvertUrl">地図URL変換ツール</a></li>
-        <li><a href="./urlCoordinates">URL座標変換ツール</a></li>
-        <li><a href="./planPolyline">折れ線プランナー</a></li>
-        <li><a href="./paintCalc">ペイント量計算ツール</a></li>
-        <li><a href="./finishPaint">完成予定日計算</a></li>
-        <li><a href="./roadDesign">道路作図</a></li>
-        <li><a href="./junctionTemplates">ジャンクションテンプレート</a></li>
-      </ul>
-    </nav>
+  <h1>折れ線プランナー</h1>
 
   <!-- ===== メインコンテンツ ===== -->
     <main class="app-main">
@@ -126,11 +96,7 @@
   </main>
 
   <!-- ===== 固定フッター ===== -->
-  <footer class="app-footer">
-    <div class="container">
-      <p class="muted">© wplace沖ノ鳥島開発 道路公社技術部</p>
-    </div>
-  </footer>
+  <!-- site-footer -->
 
   <!-- ===== スクリプト ===== -->
   <script type="module" src="./planPolyline.js"></script>

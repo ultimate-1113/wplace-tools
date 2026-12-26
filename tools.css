@@ -1,0 +1,121 @@
+@import "./style.css";
+
+.card {
+  min-width: 0;
+  padding: clamp(1rem, 3vw, 1.6rem);
+  margin-block-end: 1rem;
+  background: var(--surface);
+  border: 1px solid var(--soft);
+  border-radius: .9rem;
+  box-shadow: 0 3px 12px #10322605;
+}
+.container > form, .design-grid:not(:has(#output:not([hidden]))) {
+  max-width: 46rem;
+  margin-inline: auto;
+}
+h2 { font-size: 1.15rem; margin-bottom: .9rem; }
+h3 { font-size: .93rem; margin-bottom: .5rem; }
+.field { min-width: 0; margin-block-end: 1rem; }
+label { display: block; margin-bottom: .35rem; font-size: .92rem; font-weight: bold; }
+input,select,button { font: inherit; min-height: 44px; }
+input,select {
+  width: 100%;
+  min-width: 0;
+  padding: .55rem .7rem;
+  background: var(--surface);
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+}
+input::file-selector-button {
+  cursor: pointer;
+  border: none;
+  color: var(--accent);
+  background: var(--tint);
+  padding: .5rem;
+  margin-right: .5rem;
+  border-radius: .3rem;
+}
+button.primary, #download {
+  border: 1px solid var(--accent);
+  border-radius: .5rem;
+  padding: .65rem 1.2rem;
+  background: var(--accent);
+  color: var(--on);
+  font-weight: bold;
+  text-align: center;
+  cursor: pointer;
+}
+#download { color: var(--accent); background: var(--surface); text-decoration: none; }
+button:disabled, #download:not([href]) { opacity: .55; cursor: not-allowed; }
+.primary:enabled:hover { filter: brightness(1.13); }
+.note, form .muted { margin-bottom: 1rem; font-size: .9rem; }
+.row, .result-grid, #road, #angles { display: grid; column-gap: 1rem; }
+#road, #angles { grid-template-columns: repeat(2,minmax(0,1fr)); }
+#road fieldset { margin: 0; padding: 0; border: none; min-width: 0; }
+#road > :is(fieldset, :first-child, button) { grid-column: 1/-1; }
+#color, #edgeColor {
+  padding-left: 2.35rem;
+  background: radial-gradient(circle at 1.2rem center, var(--swatch) 9px, var(--line) 9px 10px, transparent 10px) var(--surface);
+}
+#output { scroll-margin-top: 5rem; }
+.result-grid { gap: .85rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.box { min-width: 0; padding: 1rem; background: var(--tint); border-radius: .55rem; }
+pre {
+  font: .92rem/1.7 Consolas, "SFMono-Regular", monospace;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#worldCoord,#chunkCoord,#tileCoord { white-space: pre; overflow-x: auto; }
+.details { margin-top: .9rem; }
+.details summary { color: var(--accent); cursor: pointer; }
+.details pre { margin-top: .5rem; }
+#catalog { max-height: 40vh; overflow: auto; }
+#catalog a {
+  display: flex;
+  align-items: center;
+  padding: .75rem .6rem;
+  gap: .7rem;
+  border-top: 1px solid var(--soft);
+  text-decoration: none;
+  outline-offset: -3px;
+}
+#catalog a::after { content: "›"; margin-left: auto; }
+#catalog a:is(:hover,[aria-current]) { background: var(--tint); }
+.official-badge { background: #ffe39a; color: #684709; font-size: .76rem; padding: .1rem .45rem; border-radius: .3rem; flex: none; }
+.preview {
+  image-rendering: pixelated;
+  display: block;
+  width: min(100%, 20rem);
+  max-height: 42vh;
+  object-fit: contain;
+  margin: 0 auto 1rem;
+  background: repeating-conic-gradient(#cad9d6 0 25%, #f6f9fa 0 50%) 0/20px 20px;
+}
+.actions { display: flex; gap: .7rem; flex-wrap: wrap; align-items: center; }
+.actions a:empty { display: none; }
+#message { overflow-wrap: anywhere; font-weight: bold; }
+#message:empty { display: none; }
+.design-grid > div { min-width: 0; }
+@media (min-width: 42rem) {
+  .row { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  #convert-form { display: grid; grid-template-columns: 2fr 1fr; gap: 0 1rem; }
+  #convert-form > :nth-child(n+3) { grid-column: 1/-1; justify-self: start; }
+  #convert-form > .field { width: 100%; }
+}
+@media (min-width: 54rem) {
+  .design-grid:where(:has(#output:not([hidden]))), .templates {
+    display: grid;
+    gap: 0 1.25rem;
+    grid-template-columns: repeat(2, minmax(0,1fr));
+    align-items: start;
+  }
+  .templates:has(#output:not([hidden])) > .card:not(#output) { grid-column: 1; }
+  .templates #output { grid-area: 1/2/4; }
+  .templates { grid-template-rows: auto auto 1fr; }
+  .templates #message { grid-column: 1; }
+}
+@media (max-width: 40rem) {
+  button.primary,#download { width: 100%; }
+}

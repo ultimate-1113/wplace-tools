@@ -1,0 +1,169 @@
+// Share only the calculator fields, not the page's query or unrelated controls.
+export function formConditions(id, fields) {
+  const params = new URLSearchParams({ calc: id });
+  for (const field of fields) params.set(field.id, field.value);
+  return params;
+}
+
+export function restoreConditions(id, fields, params) {
+  if (params.get("calc") !== id || params.getAll("calc").length !== 1) return false;
+  // Validate the whole snapshot before replacing any part of the current draft.
+  for (const field of fields) {
+    const values = params.getAll(field.id);
+    if (values.length !== 1) return false;
+    const copy = field.cloneNode(true);
+    copy.value = values[0];
+    if (copy.value !== values[0] || copy.selectedIndex === -1) return false;
+  }
+  for (const field of fields) field.value = params.get(field.id);
+  return true;
+}
+
+export function setupCalculator(form, prefix, calculate) {
+  const fields = [...form.querySelectorAll(".field input[id], .field select[id]")];
+  const key = "wplace:calculator:" + form.id;
+  const result = document.getElementById("result");
+  const actions = document.createElement("div");
+  actions.className = "form-tools";
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  const error = document.createElement("p");
+  error.setAttribute("role", "alert");
+  error.id = "form-error";
+  error.tabIndex = -1;
+  const link = document.createElement("input");
+  link.readOnly = true;
+  link.hidden = true;
+  link.setAttribute("aria-label", "共有URL");
+  const snapshot = () => formConditions(form.id, fields);
+  let calculated;
+
+  function button(label, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    actions.append(btn);
+  }
+
+  button("共有URLをコピー", async () => {
+    const url = new URL(location.href);
+    url.search = "";
+    url.hash = calculated ?? snapshot();
+    link.value = url.href;
+    link.hidden = false;
+    try {
+      await navigator.clipboard.writeText(url.href);
+      if (link.value === url.href) status.textContent = "共有URLをコピーしました。";
+    } catch {
+      if (link.value !== url.href) return;
+      status.textContent = "下の共有URLを選択してコピーしてください。";
+      link.focus();
+      link.select();
+    }
+  });
+
+  button("入力をクリア", () => {
+    form.reset();
+    invalidate();
+    detachShare();
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      status.textContent = "この端末の保存内容を削除できませんでした。";
+    }
+    fields[0].focus();
+  });
+  actions.append(error, status, link);
+
+  function invalidate() {
+    result.hidden = true;
+    if (calculated) {
+      for (const output of result.querySelectorAll("pre")) output.textContent = "";
+      for (const anchor of result.querySelectorAll("a[href]")) anchor.removeAttribute("href");
+    }
+    calculated = null;
+    status.textContent = error.textContent = link.value = "";
+    link.hidden = true;
+    for (const field of fields) {
+      field.removeAttribute("aria-invalid");
+      field.removeAttribute("aria-errormessage");
+    }
+    if (!actions.isConnected) form.append(actions);
+  }
+
+  function detachShare() {
+    if (location.hash.startsWith("#calc=")) {
+      history.replaceState(history.state, "", location.pathname + location.search);
+    }
+  }
+
+  function edit(event) {
+    if (!fields.includes(event.target)) return;
+    invalidate();
+    detachShare();
+    try {
+      localStorage.setItem(key, snapshot().toString());
+    } catch {
+      status.textContent = "この端末では入力内容を保存できません。";
+    }
+  }
+
+  function run(replay) {
+    invalidate();
+    const invalid = fields.find(field => !field.validity.valid);
+    if (invalid) {
+      error.textContent = invalid.labels[0].textContent + ": " + invalid.validationMessage;
+      invalid.setAttribute("aria-invalid", "true");
+      invalid.setAttribute("aria-errormessage", error.id);
+      invalid.focus();
+      return;
+    }
+    try {
+      const extra = calculate(replay);
+      calculated = snapshot();
+      calculated.set("run", "1");
+      for (const [name, value] of Object.entries(extra ?? {})) calculated.set(name, value);
+      result.hidden = false;
+    } catch (err) {
+      error.textContent = prefix + err.message;
+      error.focus();
+    }
+  }
+
+  function restore() {
+    const shared = location.hash.startsWith("#calc=");
+    let params;
+    if (shared) {
+      params = new URLSearchParams(location.hash.slice(1));
+    } else {
+      try {
+        params = new URLSearchParams(localStorage.getItem(key) ?? "");
+      } catch {
+        return;
+      }
+    }
+    if (!restoreConditions(form.id, fields, params)) {
+      if (shared) {
+        invalidate();
+        error.textContent = "共有URLの計算条件を復元できませんでした。";
+      }
+      return;
+    }
+    if (shared && params.get("run") === "1") run(params);
+    else invalidate();
+    if (!error.textContent) status.textContent = shared
+      ? "共有URLから計算条件を復元しました。"
+      : "この端末に保存した入力内容を復元しました。";
+  }
+
+  form.noValidate = true;
+  form.addEventListener("input", edit);
+  form.addEventListener("change", edit);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    run();
+  });
+  window.addEventListener("hashchange", restore);
+  restore();
+}

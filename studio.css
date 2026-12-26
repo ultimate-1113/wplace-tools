@@ -1,0 +1,52 @@
+.draft-actions, .filters, .checks, .catalog-row {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+}
+.draft-actions {
+  width: min(100% - 2rem, 66rem);
+  margin: 0 auto 1rem;
+  flex-wrap: wrap;
+  font-size: .87rem;
+  color: var(--muted);
+}
+:is(.design-settings, .draft-actions, #pager, .catalog-row) button {
+  background: var(--tint);
+  color: var(--accent);
+  border-radius: .5rem;
+  border: 1px solid var(--soft);
+  padding: .4rem .7rem;
+  cursor: pointer;
+  font-size: .88rem;
+}
+.design-settings { grid-column: 1/-1; margin-top: .75rem; }
+.filters select { width: 45%; }
+.checks { margin: .6rem 0; flex-wrap: wrap; }
+.checks label { margin: 0; }
+.checks input { width: 1.1rem; min-height: 0; height: 1.1rem; margin-right: .4rem; vertical-align: middle; accent-color: var(--accent); }
+.catalog-row { border-top: 1px solid var(--soft); }
+.catalog-row img { object-fit: contain; image-rendering: pixelated; flex: none; }
+.catalog-row button { font-size: 1.25rem; min-width: 44px; background: transparent; border: 0; }
+.catalog-row button[aria-pressed=true] { background: var(--tint); }
+#catalog .catalog-row a { border-top: 0; flex: 1; min-width: 0; }
+#pager { margin-top: .75rem; }
+.studio { border-top: 1px solid var(--soft); padding-top: .8rem; }
+.studio > summary { font-weight: bold; padding: .4rem 0; }
+#output:has(.studio[open]) > .preview { display: none; }
+.catalog-row bdi { min-width: 0; overflow-wrap: anywhere; }
+#publishNote { display: block; margin: .65rem 0; color: var(--muted); }
+.templates .uploads summary { margin-bottom: .7rem; }
+#moderation { min-width: 0; }
+@media (min-width: 54rem) {
+  .templates { grid-template-rows: auto auto auto auto 1fr; }
+  .templates #output { grid-row: 1/6; }
+  .templates #moderation { grid-column: 1; }
+  .templates:has(.studio[open]), .design-grid:has(.studio[open]) { display: block; }
+  .templates:has(.studio[open]) .library,
+  .templates:has(.studio[open]) .uploads,
+  .design-grid:has(.studio[open]) #road { display: none; }
+}
+@media (max-width: 32rem) {
+  .filters { flex-wrap: wrap; }
+  .filters select { width: 100%; }
+}

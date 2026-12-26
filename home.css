@@ -1,0 +1,73 @@
+@import "./style.css";
+
+.welcome {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: var(--surface);
+  padding: clamp(1.15rem, 3vw, 2rem);
+  margin-bottom: 1.25rem;
+}
+.welcome svg {
+  position: absolute;
+  z-index: -1;
+  right: 0;
+  top: 0;
+  width: 42%;
+  height: 100%;
+  mask-image: linear-gradient(90deg, transparent, black 28%);
+}
+.welcome h2 { font-size: 1.24rem; margin-bottom: .45rem; }
+.welcome span { font-size: clamp(1.8rem,4vw,2.35rem); letter-spacing: -.04em; }
+.welcome p { width: 64%; color: var(--muted); font-size: .94rem; }
+.tool-list { display: grid; grid-template-columns: 1fr 1fr; gap: .85rem; }
+.tool-item {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-content: start;
+  gap: .45rem 1rem;
+  padding: 1.2rem;
+  background: var(--surface);
+  border: 1px solid var(--soft);
+  border-radius: .85rem;
+}
+.tool-item svg {
+  grid-row: 1/3;
+  align-self: start;
+  width: 2.7rem;
+  padding: .58rem;
+  background: var(--tint);
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  fill: none;
+  border-radius: .7rem;
+}
+.tool-item h3 { font-size: 1.05rem; align-self: center; }
+.tool-item p { grid-column: 2/-1; color: var(--muted); font-size: .875rem; }
+.tool-item a {
+  grid-area: 1/3;
+  align-self: center;
+  font-size: .82rem;
+  font-weight: bold;
+  text-decoration: none;
+}
+.tool-item a::after { content: " →"; }
+.tool-item a::before { content: ""; position: absolute; inset: 0; }
+@media (min-width: 52.01rem) {
+  .tool-item:nth-child(5) { grid-row: span 2; align-content: center; }
+  .tool-item:not(:has(p)) { padding-block: .8rem; row-gap: 0; }
+  .tool-item:not(:has(p)) svg { grid-row: 1; }
+}
+.tool-item:is(:hover,:focus-within) { border-color: var(--accent); box-shadow: 0 4px 15px #15413312; }
+@media (max-width: 52rem) {
+  .welcome svg { display: none; }
+  .welcome p { width: auto; }
+  .tool-list { grid-template-columns: 1fr; gap: .65rem; }
+  .tool-item { padding: .9rem; column-gap: .65rem; }
+  .tool-item svg { grid-row: 1; width: 2.25rem; padding: .42rem; }
+  .tool-item h3 { font-size: .95rem; }
+  .tool-item p { grid-column: 1/-1; }
+}

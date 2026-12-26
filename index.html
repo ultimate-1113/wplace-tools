@@ -6,60 +6,51 @@
   <meta name="description" content="wplace の道路敷設・地図反映作業を効率化するための支援ツール集です。URL変換、折れ線プランナー、ペイント量計算など、作業に便利な機能をまとめて提供します。">
   <title>wplace作業支援ツール</title>
   <link rel="canonical" href="https://rc-tools.wplaceoki.com/">
-  <link rel="preload" href="./style.css" as="style">
-  <link rel="stylesheet" href="./style.css">
-  <!-- Cloudflare Web Analytics -->
-  <script defer src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "d6bd2c0d2fca4165b0b5faa0d853c779"}'></script>
-  <!-- Google tag -->
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-FSQYW6S77K"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-    gtag('config', 'G-FSQYW6S77K');
-  </script>
+  <link rel="stylesheet" href="./home.css" />
+  <script defer fetchpriority="low" src="./analytics.js"></script>
 </head>
 
 <body>
 
   <!-- ===== 固定ヘッダー ===== -->
-  <header class="app-header">
-    <div class="header-inner">
-      <h1>wplaceツール</h1>
-      <button id="menuBtn" class="menu-btn" aria-label="メニュー" aria-controls="menuPanel" aria-expanded="false">☰</button>
-    </div>
-  </header>
-
-  <!-- ===== メニュー ===== -->
-  <nav id="menuPanel" class="menu-panel" hidden>
-    <ul>
-      <li><a href="./">ホーム</a></li>
-      <li><a href="./ConvertUrl">地図URL変換ツール</a></li>
-      <li><a href="./urlCoordinates">URL座標変換ツール</a></li>
-      <li><a href="./planPolyline">折れ線プランナー</a></li>
-      <li><a href="./paintCalc">ペイント量計算ツール</a></li>
-      <li><a href="./finishPaint">完成予定日計算</a></li>
-      <li><a href="./roadDesign">道路作図</a></li>
-      <li><a href="./junctionTemplates">ジャンクションテンプレート</a></li>
-    </ul>
-  </nav>
+  <h1>wplaceツール</h1>
 
   <!-- ===== メイン ===== -->
   <main class="app-main">
     <div class="container">
 
-      <section class="card">
-        <h2>RC Tools へようこそ</h2>
+      <section>
+        <div class="welcome">
+        <h2><span>RC Tools</span> へようこそ</h2>
         <p>
           RC Tools は wplace の道路敷設・地図反映作業を効率化するためのツール集です。<br>
           必要なツールを選んでご利用ください。
         </p>
+        <svg viewBox="0 0 400 180" preserveAspectRatio="xMidYMid slice" aria-hidden="true" fill="none">
+          <defs>
+            <pattern id="blocks" width="60" height="44" patternUnits="userSpaceOnUse" patternTransform="rotate(-21)">
+              <path d="M0 44V0H60M30 0V44" stroke="#fff" stroke-width="4"/>
+            </pattern>
+            <path id="roads" d="M-5 173 410 14M151-10l80 204M140 117Q193 97 173 46Q193 97 245 77Q193 97 213 148Q193 97 140 117"/>
+          </defs>
+          <path fill="#d2ead9" d="M0 0H400V180H0z"/>
+          <path fill="url(#blocks)" d="M0 0H400V180H0z"/>
+          <path d="M275-10q90 57 40 103t51 107" stroke="#8fcbd4" stroke-width="32"/>
+          <use href="#roads" stroke="#fff" stroke-width="16"/>
+          <use href="#roads" stroke="#f0af30" stroke-width="9"/>
+          <path d="M66 146 290 60" stroke="#137565" stroke-width="6"/>
+          <circle cx="66" cy="146" r="8" fill="white" stroke="#137565" stroke-width="5"/>
+          <path d="M290 60q-20-23-20-33a20 20 0 0 1 40 0q0 10-20 33" fill="#0c5b50"/>
+          <circle cx="290" cy="27" r="8" fill="white"/>
+        </svg>
+        </div>
 
         <!-- ===== ツール一覧 ===== -->
         <div class="tool-list">
 
           <!-- 道路地図URL変換ツール -->
           <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16m6-14v16"/></svg>
             <h3>道路地図URL変換ツール</h3>
             <p>wplace道路地図のURLと現地のURLを相互に変換できます。</p>
             <a href="./ConvertUrl">
@@ -68,6 +59,7 @@
           </div>
 
           <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 1v6m0 10v6M1 12h6m10 0h6"/></svg>
             <h3>URL座標変換ツール</h3>
             <p>wplace の URL の緯度・経度から世界座標、チャンク座標、タイル座標に変換できます。</p>
             <a href="./urlCoordinates">
@@ -77,6 +69,7 @@
 
           <!-- 折れ線プランナー -->
           <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 6-11 10 6M2 17h4v4H2zM8 2h4v4H8zM18 12h4v4h-4z"/></svg>
             <h3>折れ線プランナー</h3>
             <p>始点と終点の座標から道路の折れ点を計算し、折れ線の作成が容易にできます。</p>
             <a href="./planPolyline">
@@ -86,6 +79,7 @@
 
           <!-- ペイント量計算ツール -->
           <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h14v7H3zM17 6h4v7l-10 2v6h-2v-6"/></svg>
             <h3>ペイント量計算ツール</h3>
             <p>2地点のURLから、xy方向の距離と必要なペイント量(px)を計算します。(傾きが1を跨ぐ道路には使用できません)</p>
             <a href="./paintCalc">
@@ -95,14 +89,21 @@
 
           <!-- 完成予定日計算 -->
           <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v16H3zM3 10h18M8 2v5m8-5v5m-8 8 3 3 5-5"/></svg>
             <h3>完成予定日計算</h3>
             <p>2つの日付と残りペイント数から、完成予定日・進捗速度・人数換算を推定します。</p>
             <a href="./finishPaint">
               開く
             </a>
           </div>
-        <div class="tool-item"><h3>道路作図</h3><a href="./roadDesign">開く</a></div>
-          <div class="tool-item"><h3>ジャンクションテンプレート</h3><a href="./junctionTemplates">開く</a></div>
+          <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 21C2 9 9 2 21 2M11 21c0-6 4-10 10-10"/><path stroke-dasharray="3 4" d="M6.5 21Q7 7 21 6.5"/></svg>
+            <h3>道路作図</h3><a href="./roadDesign">開く</a>
+          </div>
+          <div class="tool-item">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M2 12h20M12 2v20"/></svg>
+            <h3>ジャンクションテンプレート</h3><a href="./junctionTemplates">開く</a>
+          </div>
         </div>
       </section>
 
@@ -110,11 +111,7 @@
   </main>
 
   <!-- ===== フッター ===== -->
-  <footer class="app-footer">
-    <div class="container">
-      <p class="muted">© wplace沖ノ鳥島開発 道路公社技術部</p>
-    </div>
-  </footer>
+  <!-- site-footer -->
 
   <!-- ===== スクリプト ===== -->
   <script type="module" src="./index.js"></script>

@@ -1,0 +1,49 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # tests/browser.mjs compares the original pages with a historical revision.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm test
+        env:
+          EDITOR_BROWSER: "1"
+          STORAGE_BROWSER: "1"
+      - run: node --test tests/offline.test.mjs
+      - run: npm run build
+      - run: node tests/i18n-browser.js
+      - name: Test Pages and MCP with isolated local D1
+        env:
+          TEST_ORIGIN: http://127.0.0.1:8788
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER: wrangler@4.88.0
+        shell: bash
+        run: |
+          state="$RUNNER_TEMP/d1"
+          npx --yes "$WRANGLER" d1 migrations apply DB --local --config wrangler.local.jsonc --persist-to "$state"
+          npx --yes "$WRANGLER" pages dev dist --ip 127.0.0.1 --port 8788 --d1 DB=local-DB --persist-to "$state" &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused --max-time 5 \
+            "$TEST_ORIGIN/api/templates" -o /dev/null
+          node tests/mcp-local.mjs
+          node tests/browser.mjs
+          node tests/offline-browser.mjs
+          node tests/studio-browser.mjs
+      - run: npm audit
+        if: ${{ !cancelled() }}

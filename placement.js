@@ -1,12 +1,10 @@
-import { llzToWorldPixel, worldToLatLng, SCALE } from "./utils.js";
+import { parseWplaceURL, llzToWorldPixel, worldToLatLng, SCALE } from "./utils.js";
 
 export function placeTemplate(template, input) {
   const url = URL.parse(input);
-  const coord = (key) => Number(url?.searchParams.get(key)?.trim() || NaN);
-  const lat = coord("lat"), lng = coord("lng");
-  if (url?.hostname !== "wplace.live" || !["https:", "http:"].includes(url.protocol) ||
-      !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) >= 90 || Math.abs(lng) > 180)
+  if (url?.hostname !== "wplace.live" || !["https:", "http:"].includes(url.protocol))
     throw Error("緯度・経度を含む wplace URL を入力してください");
+  const { lat, lng } = parseWplaceURL(url);
   const { worldX, worldY } = llzToWorldPixel(lat, lng);
   const x = Math.floor(worldX), y = Math.floor(worldY);
   const { width, height } = template.image;

@@ -1,30 +1,141 @@
+import { SCALE } from "./utils.js";
+
 export const LIMIT = 1500000;
+const PNG_PREFIX = "data:image/png;base64,";
+const MAX_LAT = 85.05112878; // Web Mercator world edge, rounded outwards.
+const DEPTHS = {
+  0: [1, 2, 4, 8, 16],
+  2: [8, 16],
+  3: [1, 2, 4, 8],
+  4: [8, 16],
+  6: [8, 16],
+};
+
+function validBounds({ north, south, west, east }) {
+  return (
+    [north, south, west, east].every(Number.isFinite) &&
+    north <= MAX_LAT &&
+    north > south &&
+    south >= -MAX_LAT &&
+    west >= -180 &&
+    west < east &&
+    east <= 180
+  );
+}
+
+function word(bytes, offset = 0) {
+  return (
+    bytes.charCodeAt(offset) * 0x1000000 +
+    bytes.charCodeAt(offset + 1) * 0x10000 +
+    bytes.charCodeAt(offset + 2) * 256 +
+    bytes.charCodeAt(offset + 3)
+  );
+}
+
+function validHeaderCrc(header) {
+  // Cover the IHDR type and its 13 data bytes, not the length field.
+  let crc = 0xffffffff;
+  for (let i = 12; i < 29; i++) {
+    crc ^= header.charCodeAt(i);
+    for (let bit = 0; bit < 8; bit++)
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (~crc >>> 0) === word(header, 29);
+}
+
+function validPng({ dataUrl, width, height }) {
+  const encoded = dataUrl.slice(PNG_PREFIX.length);
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  const remainder = encoded.length % 4;
+  if (
+    remainder === 1 ||
+    (padding && remainder !== 0) ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)
+  )
+    return false;
+
+  // Read only the Base64 groups covering each header, skipping image payloads.
+  const size = Math.floor((encoded.length * 3) / 4) - padding;
+  function read(offset, length) {
+    const start = Math.floor(offset / 3) * 4;
+    const end = Math.ceil((offset + length) / 3) * 4;
+    return atob(encoded.slice(start, end)).slice(offset % 3, offset % 3 + length);
+  }
+
+  const header = read(0, 33);
+  const depth = header.charCodeAt(24);
+  const color = header.charCodeAt(25);
+  if (
+    header.length !== 33 ||
+    !header.startsWith("\x89PNG\r\n\x1a\n") ||
+    word(header, 8) !== 13 ||
+    header.slice(12, 16) !== "IHDR" ||
+    word(header, 16) !== width ||
+    word(header, 20) !== height ||
+    !DEPTHS[color]?.includes(depth) ||
+    header.charCodeAt(26) !== 0 ||
+    header.charCodeAt(27) !== 0 ||
+    header.charCodeAt(28) > 1 ||
+    !validHeaderCrc(header)
+  )
+    return false;
+
+  let palette = false;
+  let dataLength; // A zero-length IDAT still starts the consecutive IDAT run.
+  let previous;
+  for (let offset = header.length; offset + 12 <= size;) {
+    const chunk = read(offset, 8);
+    const length = word(chunk);
+    const type = chunk.slice(4);
+    offset += length + 12;
+    if (offset > size) return false;
+    if (type === "IEND")
+      return (
+        length === 0 &&
+        offset === size &&
+        dataLength > 0 &&
+        word(read(offset - 4, 4)) === 0xae426082
+      );
+    if (type === "IDAT") {
+      if (color === 3 && !palette) return false;
+      if (dataLength !== undefined && previous !== "IDAT") return false;
+      dataLength = (dataLength ?? 0) + length;
+    } else if (type === "PLTE") {
+      if (palette || dataLength !== undefined || color === 0 || color === 4)
+        return false;
+      const maxEntries = color === 3 ? 2 ** depth : 256;
+      if (!length || length % 3 || length > 3 * maxEntries) return false;
+      palette = true;
+    } else if (!/^[a-z][A-Za-z]{3}$/.test(type)) {
+      // Only ancillary chunks (lowercase first letter) can be skipped.
+      return false;
+    }
+    previous = type;
+  }
+  return false;
+}
+
 export function parseTemplate(text) {
-  if (typeof text !== "string" || new TextEncoder().encode(text).length > LIMIT)
+  // Each UTF-16 code unit contributes at most three UTF-8 bytes.
+  if (
+    typeof text !== "string" ||
+    text.length > LIMIT ||
+    (text.length * 3 > LIMIT && new TextEncoder().encode(text).length > LIMIT)
+  )
     throw Error("アップロード上限は1.5 MBです");
   const t = JSON.parse(text);
   if (
     t?.schemaVersion !== "1" ||
     typeof t.name !== "string" ||
-    !Number.isInteger(t.image?.width) ||
-    t.image.width <= 0 ||
-    !Number.isInteger(t.image.height) ||
-    t.image.height <= 0 ||
-    !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(
-      t.image.dataUrl,
-    ) ||
-    !["north", "west", "south", "east"].every((k) =>
-      Number.isFinite(t.bounds?.[k]),
+    !t.bounds ||
+    !validBounds(t.bounds) ||
+    typeof t.image?.dataUrl !== "string" ||
+    !t.image.dataUrl.startsWith(PNG_PREFIX) ||
+    ![t.image.width, t.image.height].every(
+      (n) => Number.isInteger(n) && n > 0 && n <= SCALE,
     )
   )
     throw Error(".wplace 形式を確認してください");
-  const encoded = t.image.dataUrl.slice("data:image/png;base64,".length);
-  const bytes = atob(encoded);
-  const word = (offset) =>
-    bytes.charCodeAt(offset) * 0x1000000 + bytes.charCodeAt(offset + 1) * 0x10000 +
-    bytes.charCodeAt(offset + 2) * 256 + bytes.charCodeAt(offset + 3);
-  if (bytes.length < 45 || word(8) !== 13 || bytes.slice(12, 16) !== "IHDR" ||
-      !word(16) || !word(20) || bytes.slice(-8, -4) !== "IEND")
-    throw Error("PNG画像を確認してください");
+  if (!validPng(t.image)) throw Error("PNG画像を確認してください");
   return t;
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chromium } from "playwright-core";
 const origin = process.env.TEST_ORIGIN || "http://127.0.0.1:8788";
+assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(new URL(origin).hostname));
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 try {
   const page = await browser.newPage({timezoneId:"Asia/Tokyo"});
@@ -14,6 +15,9 @@ try {
   await page.route(/^https:\/\//, (route) => route.abort());
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (/Content Security Policy/i.test(msg.text())) errors.push(msg.text());
+  });
   const coordinates = "https://wplace.live/?lat=0&lng=0";
   for (const [width, colorScheme] of [
     [360, "light"],
@@ -33,14 +37,21 @@ try {
       "/roadDesign",
       "/junctionTemplates",
     ]) {
-      await page.goto(origin + path);
+      const response = await page.goto(origin + path);
+      assert.match(response.headers()["content-security-policy"], /frame-ancestors 'none'/);
+      assert.equal(response.headers()["referrer-policy"], "no-referrer");
+      if (path === "/" && width === 360 && colorScheme === "light") {
+        const css = await page.locator('link[rel="stylesheet"]').getAttribute("href");
+        assert.match(css, /^\.\/assets\/home-[A-Z0-9]{8}\.css$/);
+        assert.match((await fetch(new URL(css, origin))).headers.get("cache-control"), /immutable/);
+      }
       if (width === 360 && colorScheme === "light" && !["/roadDesign","/junctionTemplates"].includes(path)) {
         const filename=(path.slice(1)||"index")+".html";
         const original=execFileSync("git",["show","575bf68:"+filename],{encoding:"utf8"});
         const [before,after]=await page.evaluate(html=>{
           function strings(doc){
             const body=doc.body.cloneNode(true);
-            body.querySelectorAll("script").forEach(node=>node.remove());
+            body.querySelectorAll("script,#langBtn,.form-tools,[data-site-extra]").forEach(node=>node.remove());
             body.querySelectorAll('a[href="./roadDesign"],a[href="./junctionTemplates"]').forEach(node=>(node.closest("li,.tool-item")||node).remove());
             return [doc.title,body.textContent.replace(/\s+/g," ").trim(),...Array.from(body.querySelectorAll("input"),node=>node.placeholder)];
           }
@@ -51,6 +62,9 @@ try {
       await page.click("#menuBtn");
       assert.ok(await page.isVisible("#menuPanel"));
       await page.keyboard.press("Escape");
+      assert.equal(await page.isVisible("#menuPanel"), false);
+      await page.click("#menuBtn");
+      await page.click("h1");
       assert.equal(await page.isVisible("#menuPanel"), false);
       assert.ok(
         await page.evaluate(
@@ -69,6 +83,13 @@ try {
     assert.equal(await page.textContent("#bendLocal"), "—");
     assert.equal(await page.isVisible("#bendLink"), false);
   }
+  await page.goto(origin+"/urlCoordinates");
+  const observed="https://wplace.live/?lat=25.163940359951788&lng=61.17200683593751&zoom=15&select=1";
+  await page.fill("#urlInput",observed);
+  await page.click("[type=submit]");
+  assert.equal(await page.textContent("#worldCoord"),"(1372000, 876007)");
+  assert.equal(await page.textContent("#tileCoord"),"[1372, 876] (0, 7)");
+  assert.equal(await page.textContent("#chunkCoord"),"[343, 219] (0, 7)");
   await page.goto(origin+"/ConvertUrl");
   const india="https://wplace.live/?lat=0&lng=70";
   await page.selectOption("#modeSelect","reverse");await page.fill("#urlInput",india);await page.click("[type=submit]");
@@ -91,7 +112,7 @@ try {
   assert.equal(finish.finishDate,"2026-04-01T05:00:00.000Z");assert.equal(await page.textContent("#outFinish"),"2026/04/01 14:00");
   await page.goto(origin + "/roadDesign");
   await page.fill("#center", coordinates);
-  await page.click("#road button");
+  await page.click("#road [type=submit]");
   await page.locator("#preview").waitFor();
   assert.ok(
     await page.locator("#preview").evaluate(async (img) => {
@@ -104,11 +125,26 @@ try {
   const link = await page.getAttribute("#shared", "href");
   await page.goto(new URL(link, origin).href);
   await page.locator("#preview").waitFor();
+  await page.locator('#catalog[aria-busy="false"]').waitFor();
+  assert.equal(await page.locator('script[src^="https:"]').count(), 0);
+  await page.fill("#placement", "https://wplace.live/?lat=12&lng=140");
+  const placed = await page.getAttribute("#download", "href");
+  assert.match(placed, /^blob:/);
+  await page.fill("#placement", "https://wplace.live/?lat=12&lng=140&zoom=19");
+  assert.equal(await page.getAttribute("#download", "href"), placed);
+  await page.fill("#placement", "https://wplace.live/");
+  assert.ok(await page.locator("#share").isDisabled());
+  assert.equal(await page.getAttribute("#download", "href"), null);
+  await page.fill("#placement", "");
+  assert.ok(await page.locator("#share").isEnabled());
   const privateId = new URL(link, origin).searchParams.get("id");
   assert.equal(await page.locator(`#catalog a[href="?id=${privateId}"]`).count(), 0);
   assert.ok(await page.locator("#publish").isDisabled());
   assert.equal(await page.locator("#output #publish").count(), 0);
-  const bytes = await (await fetch(origin + "/api/templates/" + privateId)).arrayBuffer();
+  const file = await fetch(origin + "/api/templates/" + privateId);
+  assert.match(file.headers.get("cache-control"), /no-store/);
+  assert.equal(file.headers.get("x-content-type-options"), "nosniff");
+  const bytes = await file.arrayBuffer();
   await page.setInputFiles("#upload", { name: "road.wplace", mimeType: "application/json", buffer: Buffer.from(bytes) });
   await page.click("#publish");
   await page.waitForSelector("#published[href]");

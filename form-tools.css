@@ -1,0 +1,36 @@
+.form-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  width: 100%;
+  margin-top: .85rem;
+}
+.form-tools button {
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  padding: .5rem .8rem;
+  cursor: pointer;
+}
+.form-tools button:hover { background: var(--tint); }
+.form-tools p {
+  width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: .92rem;
+}
+.form-tools p:empty { display: none; }
+#form-error {
+  color: var(--ink);
+  background: var(--bg);
+  border-inline-start: .3rem solid #d45432;
+  padding: .7rem .9rem;
+  scroll-margin-top: 5rem;
+  font-weight: bold;
+  white-space: pre-line;
+}
+form [aria-invalid="true"] {
+  border-color: #d45432;
+  scroll-margin-top: 7rem;
+}

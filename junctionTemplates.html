@@ -12,71 +12,51 @@
       rel="canonical"
       href="https://rc-tools.wplaceoki.com/junctionTemplates"
     />
-    <link rel="preload" href="./style.css" as="style" />
-    <link rel="stylesheet" href="./style.css" />
-    <script
-      defer
-      src="https://static.cloudflareinsights.com/beacon.min.js"
-      data-cf-beacon='{"token": "d6bd2c0d2fca4165b0b5faa0d853c779"}'
-    ></script>
-    <script
-      async
-      src="https://www.googletagmanager.com/gtag/js?id=G-FSQYW6S77K"
-    ></script>
-    <script>
-      window.dataLayer = window.dataLayer || [];
-      function gtag() {
-        dataLayer.push(arguments);
-      }
-      gtag("js", new Date());
-      gtag("config", "G-FSQYW6S77K");
-    </script>
+    <link rel="stylesheet" href="./tools.css" />
+    <script defer fetchpriority="low" src="./analytics.js"></script>
   </head>
 
   <body>
-    <header class="app-header">
-      <div class="header-inner">
-        <h1>ジャンクションテンプレート</h1>
-        <button
-          id="menuBtn"
-          class="menu-btn"
-          aria-label="メニュー"
-          aria-controls="menuPanel"
-          aria-expanded="false"
-        >
-          ☰
-        </button>
-      </div>
-    </header>
-
-    <nav id="menuPanel" class="menu-panel" hidden>
-      <ul>
-        <li><a href="./">ホーム</a></li>
-        <li><a href="./ConvertUrl">地図URL変換ツール</a></li>
-        <li><a href="./urlCoordinates">URL座標変換ツール</a></li>
-        <li><a href="./planPolyline">折れ線プランナー</a></li>
-        <li><a href="./paintCalc">ペイント量計算ツール</a></li>
-        <li><a href="./finishPaint">完成予定日計算</a></li>
-        <li><a href="./roadDesign">道路作図</a></li>
-        <li><a href="./junctionTemplates">ジャンクションテンプレート</a></li>
-      </ul>
-    </nav>
+  <h1>ジャンクションテンプレート</h1>
 
     <main class="app-main">
-      <div class="container">
-        <section class="card">
+      <div class="container templates">
+        <section class="card library">
           <h2>テンプレート一覧</h2>
-          <div id="catalog"></div>
+          <div class="filters">
+            <input type="search" id="search" aria-label="名前で検索" placeholder="名前で検索" maxlength="100" />
+            <select id="scope" aria-label="表示するテンプレート">
+              <option value="all">すべて</option>
+              <option value="favorites">お気に入り</option>
+              <option value="recent">最近使った項目</option>
+            </select>
+          </div>
+          <div class="actions checks">
+            <label><input type="checkbox" id="officialOnly" />公式のみ</label>
+            <label><input type="checkbox" id="thumbnails" />画像を表示</label>
+          </div>
+          <div id="catalog" aria-busy="true"></div>
+          <div class="actions" id="pager" hidden>
+            <button type="button" id="prev">前へ</button>
+            <output id="pageNo"></output>
+            <button type="button" id="next">次へ</button>
+          </div>
         </section>
-        <section class="card">
+        <section class="card uploads">
           <div class="field">
             <label for="upload">共有する .wplace ファイル（1.5 MBまで）</label
             ><input id="upload" name="upload" type="file" accept=".wplace" />
           </div>
+          <label class="checks"><input type="checkbox" id="neutral" />公開時に設置地点を原点に移す</label>
+          <small id="publishNote" hidden>一覧に公開するのは選択したファイルです。編集後の内容を公開するには、ダウンロードして選び直してください。</small>
           <div class="actions">
             <button id="publish" class="primary" type="button" disabled>アップロードして一覧に公開</button>
             <a id="published"></a>
           </div>
+          <details class="details">
+            <summary>PNG から作成</summary>
+            <input id="pngInput" type="file" accept="image/png" aria-label="PNG から作成" />
+          </details>
         </section>
         <section id="output" class="card" hidden>
           <h2>プレビュー</h2>
@@ -94,14 +74,11 @@
           </div>
         </section>
         <p id="message" role="status"></p>
+        <div id="moderation"></div>
       </div>
     </main>
 
-    <footer class="app-footer">
-      <div class="container">
-        <p class="muted">© wplace沖ノ鳥島開発 道路公社技術部</p>
-      </div>
-    </footer>
+  <!-- site-footer -->
 
     <script type="module" src="./junctionTemplates.js"></script>
   </body>

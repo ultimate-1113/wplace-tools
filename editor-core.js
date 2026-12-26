@@ -1,0 +1,278 @@
+import { MOD_TILE, MOD_CHUNK, SCALE, llzToWorldPixel, worldToLatLng } from "./utils.js";
+
+const MAX_PIXELS = 4194304;
+
+export function checkSize(width, height) {
+  if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= SCALE) ||
+      width * height > MAX_PIXELS)
+    throw Error("編集範囲は 4,194,304 画素までです。合成位置や画像サイズを確認してください。");
+}
+
+export function boundsOf({ x, y, width, height }) {
+  checkSize(width, height);
+  if (![x, y].every(Number.isInteger) || x < 0 || y < 0 ||
+      x + width > SCALE || y + height > SCALE)
+    throw Error("画像が地図の範囲を超えます。設置位置を調整してください。");
+  const nw = worldToLatLng(x, y), se = worldToLatLng(x + width, y + height);
+  return { north: nw.lat, west: nw.lng, south: se.lat, east: se.lng };
+}
+
+export function rectOf({ bounds, image: { width, height } }) {
+  checkSize(width, height);
+  const { worldX, worldY } = llzToWorldPixel(bounds.north, bounds.west);
+  // The official 97px overlay starts exactly between two cells, up to projection noise.
+  return { x: Math.round(worldX + 1e-7), y: Math.round(worldY + 1e-7), width, height };
+}
+
+export function sameRect(a, b) {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+// Straight RGBA, most significant byte first. All fully transparent pixels are zero.
+export function histogram({ pixels }) {
+  const sorted = pixels.slice().sort();
+  let total = 0, size = 0, partial = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    if (!sorted[i]) continue;
+    if (sorted[i] !== sorted[i - 1]) size++;
+    if ((sorted[i] & 255) !== 255) partial++;
+    total++;
+  }
+  const colors = new Uint32Array(size), counts = new Uint32Array(size);
+  let index = -1;
+  for (let i = pixels.length - total; i < sorted.length; i++) {
+    if (sorted[i] !== sorted[i - 1]) colors[++index] = sorted[i];
+    counts[index]++;
+  }
+  return { total, partial, colors, counts };
+}
+
+export function transform(frame, op) {
+  const { x, y, width: w, height: h, pixels } = frame;
+  const turn = op === "cw" || op === "ccw";
+  const rect = turn ? {
+    x: x + Math.floor(w / 2) - Math.floor(h / 2),
+    y: y + Math.floor(h / 2) - Math.floor(w / 2),
+    width: h, height: w,
+  } : { x, y, width: w, height: h };
+  if (turn && w !== h) boundsOf(rect);
+  const output = new Uint32Array(pixels.length);
+  for (let row = 0; row < h; row++) {
+    for (let col = 0; col < w; col++) {
+      let dest;
+      switch (op) {
+        case "cw": dest = col * h + h - 1 - row; break;
+        case "ccw": dest = (w - 1 - col) * h + row; break;
+        case "flipX": dest = row * w + w - 1 - col; break;
+        case "flipY": dest = (h - 1 - row) * w + col; break;
+        default: throw Error("変換を選択してください");
+      }
+      output[dest] = pixels[row * w + col];
+    }
+  }
+  return { ...rect, pixels: output };
+}
+
+export function replaceColor(frame, from, to) {
+  if (from === to || !frame.pixels.includes(from)) return frame;
+  return { ...frame, pixels: frame.pixels.map(c => c === from ? to : c) };
+}
+
+export function inside({ width, height }, { x, y }) {
+  return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < width && y < height;
+}
+
+// Only the in-progress stroke is mutable. Interpolate skipped pointer samples.
+export function drawLine(frame, start, end, color, symmetry) {
+  if (!inside(frame, start) || !inside(frame, end)) return false;
+  const { width, height, pixels } = frame;
+  const dx = end.x - start.x, dy = end.y - start.y;
+  const steps = Math.max(1, Math.abs(dx), Math.abs(dy));
+  let changed = false;
+  function put(x, y) {
+    const i = y * width + x;
+    if (pixels[i] !== color) changed = true;
+    pixels[i] = color;
+  }
+  for (let i = 0; i <= steps; i++) {
+    const x = start.x + Math.round(dx * i / steps), y = start.y + Math.round(dy * i / steps);
+    const rx = width - 1 - x, ry = height - 1 - y;
+    put(x, y);
+    if (symmetry === "x" || symmetry === "both") put(rx, y);
+    if (symmetry === "y" || symmetry === "both") put(x, ry);
+    if (symmetry === "point" || symmetry === "both") put(rx, ry);
+  }
+  return changed;
+}
+
+export function offsetFor(base, layer, mode, a, b) {
+  if (mode === "bounds") return { x: layer.x - base.x, y: layer.y - base.y };
+  if (mode === "relative" && [a.x, a.y].every(Number.isSafeInteger)) return a;
+  if (mode === "anchor" && inside(base, a) && inside(layer, b))
+    return { x: a.x - b.x, y: a.y - b.y };
+  throw Error("整数で指定してください。接続点は各画像の範囲内に置いてください。");
+}
+
+export function mergeRect(base, layer, { x, y }) {
+  const left = Math.min(x, 0), top = Math.min(y, 0);
+  const rect = {
+    x: base.x + left, y: base.y + top,
+    width: Math.max(base.width, x + layer.width) - left,
+    height: Math.max(base.height, y + layer.height) - top,
+  };
+  boundsOf(rect);
+  return rect;
+}
+
+export function merge(base, layer, offset, behind = false) {
+  const rect = mergeRect(base, layer, offset);
+  const pixels = new Uint32Array(rect.width * rect.height);
+  const dx = base.x - rect.x, dy = base.y - rect.y;
+  for (let y = 0; y < base.height; y++) {
+    const start = y * base.width;
+    pixels.set(base.pixels.subarray(start, start + base.width), (dy + y) * rect.width + dx);
+  }
+  // Overlay by cell, not alpha blending: never invent a non-palette color.
+  for (let y = 0; y < layer.height; y++) {
+    let dest = (dy + offset.y + y) * rect.width + dx + offset.x;
+    for (let x = 0; x < layer.width; x++, dest++) {
+      const color = layer.pixels[y * layer.width + x];
+      if (color && (!behind || !pixels[dest])) pixels[dest] = color;
+    }
+  }
+  return { ...rect, pixels };
+}
+
+export function pixelAt(frame, x, y) {
+  if (x < 0 || y < 0 || x >= frame.width || y >= frame.height) return 0;
+  return frame.pixels[y * frame.width + x];
+}
+
+export function differences(before, after) {
+  const dx = after.x - before.x, dy = after.y - before.y;
+  let added = 0, removed = 0, changed = 0;
+  for (let y = 0; y < after.height; y++) {
+    for (let x = 0; x < after.width; x++) {
+      const next = after.pixels[y * after.width + x];
+      if (!next) continue;
+      const prev = pixelAt(before, x + dx, y + dy);
+      if (!prev) added++;
+      else if (next !== prev) changed++;
+    }
+  }
+  // Check the old footprint separately: rotation or a comparison file may lie outside the new one.
+  for (let y = 0; y < before.height; y++)
+    for (let x = 0; x < before.width; x++)
+      if (before.pixels[y * before.width + x] && !pixelAt(after, x - dx, y - dy)) removed++;
+  return { added, removed, changed };
+}
+
+// Opposite painted neighbors separated by one empty cell. Ignore bends that
+// already connect through the surrounding 8 cells.
+export function isGap(frame, x, y, target = 0) {
+  const hit = (dx, dy) => {
+    const c = pixelAt(frame, x + dx, y + dy);
+    return target ? c === target : !!c;
+  };
+  if (hit(0, 0)) return false;
+  const n = hit(0, -1), s = hit(0, 1), e = hit(1, 0), w = hit(-1, 0);
+  if ((n && s && !e && !w) || (e && w && !n && !s)) return true;
+  return !n && !s && !e && !w &&
+    ((hit(-1, -1) && hit(1, 1)) || (hit(-1, 1) && hit(1, -1)));
+}
+
+export function gaps(frame, target = 0) {
+  const { width, pixels } = frame;
+  const marks = new Uint8Array(pixels.length);
+  let count = 0;
+  for (let i = 0; i < pixels.length; i++) {
+    if (target ? pixels[i] === target : pixels[i]) continue;
+    if (isGap(frame, i % width, Math.floor(i / width), target)) {
+      marks[i] = 1;
+      count++;
+    }
+  }
+  return { marks, count };
+}
+
+// Flag a one-cell notch or bump only if the edge runs straight on both sides.
+export function unevenEdges({ width, height, pixels }, target = 0) {
+  const marks = new Uint8Array(pixels.length);
+  const hit = i => target ? pixels[i] === target : !!pixels[i];
+  let count = 0;
+  function inspect(length, depth, along, across) {
+    for (let line = 0; line < depth; line++) {
+      for (let pos = 2; pos + 2 < length; pos++) {
+        const i = line * across + pos * along;
+        const expected = hit(i - along);
+        if (expected === hit(i) || marks[i] || hit(i + along) !== expected ||
+            hit(i - 2 * along) !== expected || hit(i + 2 * along) !== expected) continue;
+        // The reference line must separate painted pixels from the background.
+        const before = line > 0 && hit(i - across - along);
+        const after = line + 1 < depth && hit(i + across - along);
+        if (before === after) continue;
+        const inner = before ? i - across : i + across;
+        if (!hit(inner) || !hit(inner + along) || !hit(inner - 2 * along) || !hit(inner + 2 * along)) continue;
+        marks[i] = 1;
+        count++;
+      }
+    }
+  }
+  inspect(width, height, 1, width);
+  inspect(height, width, width, 1);
+  return { marks, count };
+}
+
+export function splitRects(frame, mod) {
+  if (mod !== MOD_TILE && mod !== MOD_CHUNK) throw Error("分割単位を確認してください");
+  boundsOf(frame);
+  const right = frame.x + frame.width, bottom = frame.y + frame.height;
+  const parts = [];
+  for (let y = frame.y; y < bottom; y += mod - y % mod) {
+    for (let x = frame.x; x < right; x += mod - x % mod) {
+      const width = Math.min(right - x, mod - x % mod);
+      const height = Math.min(bottom - y, mod - y % mod);
+      parts.push({ x, y, width, height });
+    }
+  }
+  return parts;
+}
+
+export function crop(frame, rect) {
+  const { width, height } = rect;
+  const pixels = new Uint32Array(width * height);
+  const start = (rect.y - frame.y) * frame.width + rect.x - frame.x;
+  for (let row = 0; row < height; row++) {
+    const from = start + row * frame.width;
+    pixels.set(frame.pixels.subarray(from, from + width), row * width);
+  }
+  return { ...rect, pixels };
+}
+
+export function history(initial) {
+  const past = [], future = [];
+  let current = initial;
+  const cost = entry => entry.frame.pixels.byteLength + entry.template.image.dataUrl.length * 2;
+  return {
+    get current() { return current; },
+    get canUndo() { return past.length > 0; },
+    get canRedo() { return future.length > 0; },
+    push(entry) {
+      future.length = 0;
+      past.push(current);
+      current = entry;
+      let bytes = past.reduce((sum, item) => sum + cost(item), 0);
+      while (past.length > 32 || bytes > 40 * 1024 * 1024) bytes -= cost(past.shift());
+    },
+    undo() {
+      if (!past.length) return;
+      future.push(current);
+      current = past.pop();
+    },
+    redo() {
+      if (!future.length) return;
+      past.push(current);
+      current = future.pop();
+    },
+  };
+}

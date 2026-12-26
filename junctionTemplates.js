@@ -1,98 +1,141 @@
 import "./menu.js";
-import { show, message, submitTemplate } from "./template-view.js";
+import { show, message, submitTemplate, invalidate } from "./template-view.js";
 import { LIMIT, parseTemplate } from "./template.js";
 import { placeTemplate } from "./placement.js";
+import { loadCatalog } from "./catalog.js";
+import { onRestore, saveDraft } from "./studio.js";
 const placement = document.getElementById("placement");
-let original;
+const note = document.getElementById("publishNote");
+let original, position;
 function openTemplate(text) {
-  show(text);
-  original = text;
+  const template = parseTemplate(text);
+  show(text, template);
+  original = { text, template };
+  position = "";
   placement.value = "";
-  document.getElementById("share").disabled = false;
 }
 placement.oninput = () => {
   const url = placement.value.trim();
+  note.hidden = !selected || (!url && selected.text === original.text);
   try {
-    if (!url) return openTemplate(original);
-    const { template, x, y } = placeTemplate(parseTemplate(original), url);
-    show(JSON.stringify(template));
-    document.getElementById("share").disabled = false;
+    if (!url) {
+      show(original.text, original.template, false);
+      position = "";
+      return;
+    }
+    const { template, x, y } = placeTemplate(original.template, url);
+    if (position === x + "," + y) return;
+    show(JSON.stringify(template), template, false);
+    position = x + "," + y;
     message(`設置地点（中心）: (${x}, ${y})`);
   } catch (err) {
-    document.getElementById("download").removeAttribute("href");
-    document.getElementById("share").disabled = true;
-    document.getElementById("shared").removeAttribute("href");
-    document.getElementById("shared").textContent = "";
+    position = null;
+    invalidate();
     message(err.message);
   }
 };
-const upload = document.getElementById("upload");
-const publish = document.getElementById("publish");
-const published = document.getElementById("published");
-let selected;
-upload.onchange = async () => {
-  const file = upload.files[0];
+const el = id => document.getElementById(id);
+const upload = el("upload"), png = el("pngInput");
+const publish = el("publish"), published = el("published");
+const id = new URLSearchParams(location.search).get("id");
+let selected, version = 0;
+
+el("output").addEventListener("edited", event => {
+  original = event.detail;
+  note.hidden = !selected || selected.text === original.text;
+  placement.value = "";
+  position = "";
+});
+function resetSelection() {
+  version++;
   selected = null;
+  note.hidden = true;
+  original = null;
   publish.disabled = true;
   published.removeAttribute("href");
   published.textContent = "";
+  invalidate();
+  el("output").hidden = true;
+  message("");
+}
+onRestore(text => {
+  resetSelection();
+  upload.value = png.value = "";
+  openTemplate(text);
+});
+upload.onchange = png.onchange = async event => {
+  const input = event.target;
+  const file = input.files[0];
+  if (!file) return;
+  resetSelection();
+  const token = version;
+  (input === upload ? png : upload).value = "";
   try {
-    if (!file) return;
+    if (input === png) {
+      const { importPng } = await import("./editor.js");
+      const text = JSON.stringify(await importPng(file));
+      if (token !== version) return;
+      openTemplate(text);
+      saveDraft(text);
+      return;
+    }
     if (file.size > LIMIT) throw Error("アップロード上限は1.5 MBです");
-    const text = await file.text();
-    if (upload.files[0] !== file) return;
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+    if (token !== version) return;
     openTemplate(text);
     selected = { text, key: crypto.randomUUID() };
     publish.disabled = false;
   } catch (err) {
-    message(err.message);
+    if (token === version) message(err.message);
   }
+};
+el("neutral").onchange = () => {
+  if (!selected) return;
+  selected = { text: selected.text, key: crypto.randomUUID() };
+  published.removeAttribute("href");
+  published.textContent = "";
+  publish.disabled = false;
 };
 publish.onclick = async () => {
   const entry = selected;
   if (!entry) return;
   publish.disabled = true;
+  el("neutral").disabled = true;
   try {
-    const url = await submitTemplate(entry.text, entry.key, true);
+    let text = entry.text;
+    if (el("neutral").checked) {
+      const { neutralSource } = await import("./neutral.js");
+      text = await neutralSource(text);
+    }
+    if (selected !== entry) return;
+    const url = await submitTemplate(text, entry.key, true);
     if (selected === entry) {
       published.href = url;
       published.textContent = "公開したテンプレート";
     }
     await loadCatalog();
   } catch (err) {
-    if (entry === selected) publish.disabled = false;
-    message(err.message);
+    if (entry === selected) {
+      publish.disabled = false;
+      message(err.message);
+    }
+  } finally {
+    el("neutral").disabled = false;
   }
 };
-async function load() {
-  const id = new URLSearchParams(location.search).get("id");
-  if (id) {
-    const r = await fetch("/api/templates/" + encodeURIComponent(id));
-    if (!r.ok) throw Error("テンプレートが見つかりません");
-    openTemplate(await r.text());
+
+async function loadTemplate() {
+  if (!id) return;
+  if (!/^[A-Za-z0-9_-]{16}$/.test(id)) throw Error("テンプレートが見つかりません");
+  const response = await fetch("/api/templates/" + id);
+  if (!response.ok) throw Error("テンプレートが見つかりません");
+  const text = await response.text();
+  if (version === 0) {
+    openTemplate(text);
   }
-  await loadCatalog();
 }
-async function loadCatalog() {
-  const r = await fetch("/api/templates");
-  if (!r.ok) throw Error("一覧を取得できません");
-  const catalog = document.getElementById("catalog");
-  const items = await r.json();
-  catalog.replaceChildren();
-  for (const item of items) {
-    const a = document.createElement("a");
-    a.href = "?id=" + encodeURIComponent(item.id);
-    a.textContent = item.name;
-    catalog.append(a);
-    if (item.official) {
-      const badge = document.createElement("strong");
-      badge.className = "official-badge";
-      badge.textContent = "公式";
-      catalog.append(badge);
-    }
-    catalog.append(document.createElement("br"));
-  }
-  if (!catalog.children.length)
-    catalog.textContent = "登録されているテンプレートはありません。";
-}
-load().catch((e) => message(e.message));
+loadCatalog();
+loadTemplate().catch(err => { if (!version) message(err.message); });
+import("./moderation.js")
+  .then(({ mountModeration }) => mountModeration(el("moderation"), id))
+  .catch(() => { el("moderation").textContent = "投稿管理を読み込めません"; });

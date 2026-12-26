@@ -9,55 +9,12 @@
 
     <title>wplace 道路作図</title>
     <link rel="canonical" href="https://rc-tools.wplaceoki.com/roadDesign" />
-    <link rel="preload" href="./style.css" as="style" />
-    <link rel="stylesheet" href="./style.css" />
-    <script
-      defer
-      src="https://static.cloudflareinsights.com/beacon.min.js"
-      data-cf-beacon='{"token": "d6bd2c0d2fca4165b0b5faa0d853c779"}'
-    ></script>
-    <script
-      async
-      src="https://www.googletagmanager.com/gtag/js?id=G-FSQYW6S77K"
-    ></script>
-    <script>
-      window.dataLayer = window.dataLayer || [];
-      function gtag() {
-        dataLayer.push(arguments);
-      }
-      gtag("js", new Date());
-      gtag("config", "G-FSQYW6S77K");
-    </script>
+    <link rel="stylesheet" href="./tools.css" />
+    <script defer fetchpriority="low" src="./analytics.js"></script>
   </head>
 
   <body>
-    <header class="app-header">
-      <div class="header-inner">
-        <h1>道路作図</h1>
-        <button
-          id="menuBtn"
-          class="menu-btn"
-          aria-label="メニュー"
-          aria-controls="menuPanel"
-          aria-expanded="false"
-        >
-          ☰
-        </button>
-      </div>
-    </header>
-
-    <nav id="menuPanel" class="menu-panel" hidden>
-      <ul>
-        <li><a href="./">ホーム</a></li>
-        <li><a href="./ConvertUrl">地図URL変換ツール</a></li>
-        <li><a href="./urlCoordinates">URL座標変換ツール</a></li>
-        <li><a href="./planPolyline">折れ線プランナー</a></li>
-        <li><a href="./paintCalc">ペイント量計算ツール</a></li>
-        <li><a href="./finishPaint">完成予定日計算</a></li>
-        <li><a href="./roadDesign">道路作図</a></li>
-        <li><a href="./junctionTemplates">ジャンクションテンプレート</a></li>
-      </ul>
-    </nav>
+  <h1>道路作図</h1>
 
     <main class="app-main">
       <div class="container">
@@ -69,6 +26,11 @@
                 <option value="circle">円</option>
                 <option value="arc">円弧</option>
                 <option value="clothoid">クロソイド</option>
+                <option value="line">直線</option>
+                <option value="polyline">連続道路</option>
+                <option value="roundabout">ラウンドアバウト</option>
+                <option value="cloverleaf">クローバー型</option>
+                <option value="trumpet">トランペット型</option>
               </select>
             </div>
             <fieldset id="centerFields">
@@ -77,7 +39,7 @@
                 ><input id="center" name="center" type="url" required />
               </div>
             </fieldset>
-            <fieldset id="spiralFields">
+            <fieldset id="spiralFields" hidden disabled>
               <div class="field">
                 <label for="start">進入地点URL</label
                 ><input id="start" name="start" type="url" required />
@@ -95,19 +57,43 @@
                 <label for="end">退出地点URL</label
                 ><input id="end" name="end" type="url" required />
               </div>
+            </fieldset>
+            <fieldset id="pathFields" hidden disabled>
               <div class="field">
-                <label for="length">緩和区間長(px)</label
-                ><input
-                  id="length"
-                  name="length"
-                  type="number"
-                  min="1"
-                  value="20"
+                <label for="points">地点URL（通る順に1行1件、2～128件）</label>
+                <textarea
+                  id="points"
+                  name="points"
+                  rows="5"
+                  inputmode="url"
+                  spellcheck="false"
+                  autocomplete="off"
                   required
-                />
+                ></textarea>
+              </div>
+              <div class="field">
+                <label for="corner">折れ点の接続</label>
+                <select id="corner" name="corner" aria-describedby="cornerNote">
+                  <option value="arc">円弧で丸める</option>
+                  <option value="clothoid">クロソイドで丸める</option>
+                  <option value="sharp">折れ線のまま</option>
+                </select>
+                <small id="cornerNote">短い区間では半径と緩和区間長を自動で縮めます。</small>
               </div>
             </fieldset>
-            <fieldset id="angles">
+            <div class="field" hidden>
+              <label for="length">緩和区間長(px)</label
+              ><input
+                id="length"
+                name="length"
+                type="number"
+                min="1"
+                value="20"
+                disabled
+                required
+              />
+            </div>
+            <fieldset id="angles" hidden disabled>
               <div class="field">
                 <label for="startAngle">開始角(度)</label
                 ><input
@@ -144,6 +130,21 @@
                 required
               />
             </div>
+            <div class="field" hidden>
+              <label for="arms">分岐数</label>
+              <input id="arms" name="arms" type="number" min="3" max="8" value="4" disabled required />
+            </div>
+            <fieldset id="junctionFields" hidden disabled>
+              <div class="field">
+                <label for="armLength">接続道路長(px)</label>
+                <input id="armLength" name="armLength" type="number" min="1" max="32000" value="50" required />
+              </div>
+              <div class="field">
+                <label for="rotation">回転角(度)</label>
+                <input id="rotation" name="rotation" type="number" min="0" max="360" value="0" required />
+              </div>
+              <p class="muted">半径は環道・ループの中心線まで。接続道路は外側に延び、回転は時計回りです。</p>
+            </fieldset>
             <div class="field">
               <label for="width">道路幅(px)</label
               ><input
@@ -175,6 +176,20 @@
               </select>
             </div>
             <div class="field">
+              <label for="spacing">並行間隔(px)</label>
+              <input
+                id="spacing"
+                name="spacing"
+                type="number"
+                min="0"
+                max="32000"
+                value="0"
+                aria-describedby="spacingNote"
+                required
+              />
+              <small id="spacingNote">0で1本。2本なら道路幅より広い中心線間隔を指定。</small>
+            </div>
+            <div class="field">
               <label for="color">路面色</label
               ><select id="color" name="color"></select>
             </div>
@@ -182,7 +197,7 @@
               <label for="edgeColor">縁色</label
               ><select id="edgeColor" name="edgeColor"></select>
             </div>
-            <button class="primary">作図する</button>
+            <button type="submit" class="primary">作図する</button>
           </form>
           <div>
             <section id="output" class="card" hidden>
@@ -202,11 +217,7 @@
       </div>
     </main>
 
-    <footer class="app-footer">
-      <div class="container">
-        <p class="muted">© wplace沖ノ鳥島開発 道路公社技術部</p>
-      </div>
-    </footer>
+  <!-- site-footer -->
 
     <script type="module" src="./roadDesign.js"></script>
   </body>

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { LIMIT } from "../template.js";
 const host = process.env.TEST_ORIGIN || "http://127.0.0.1:8788";
+assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(new URL(host).hostname));
 async function rpc(method, params) {
   const r = await fetch(host + "/mcp", {
     method: "POST",
@@ -25,6 +26,15 @@ async function call(name, args) {
 const url = "https://wplace.live/?lat=0&lng=0";
 assert.ok((await rpc("tools/list", {})).tools.length >= 9);
 assert.equal((await call("url_to_coordinates", { url })).worldX, 1024000);
+const start = "https://wplace.live/?lat=25.163980434496008&lng=61.171962559277304&zoom=15&select=1";
+const end = "https://wplace.live/?lat=25.163940359951788&lng=61.17200683593751&zoom=15&select=1";
+const p = await call("url_to_coordinates", { url: end });
+assert.deepEqual([p.worldX, p.worldY, p.tLocalX, p.tLocalY], [1372000, 876007, 0, 7]);
+assert.equal((await call("calculate_paint", { start, end })).requiredPx, 0);
+const junction = await call("generate_road", { kind: "roundabout", center: end, radius: 35, arms: 5 });
+assert.ok(junction.width > 70);
+assert.deepEqual((await call("generate_road", { kind: "roundabout", center: start, radius: 35, arms: 5 })).bounds,
+  junction.bounds);
 assert.equal(
   (await call("plan_polyline", { start: url, end: url })).bend,
   null,
@@ -79,6 +89,17 @@ const official = (await call("list_templates", {})).templates.find(t => t.offici
 assert.equal(official.id, "irJkh26b4BwCLtlQ");
 assert.equal((await fetch(host + "/api/templates/official-roundabout")).status, 404);
 const saved = await call("get_template", { id: official.id });
+const filtered = await call("list_templates", { q: "ラウンド", official: true, limit: 1 });
+assert.deepEqual(filtered.templates, [official]);
+const placed = await (await fetch(junction.download)).text();
+const neutral = await call("upload_template", {
+  source: placed, requestKey: crypto.randomUUID(), hideLocation: true,
+});
+const original = JSON.parse(placed);
+const moved = JSON.parse((await call("get_template", { id: neutral.id })).source);
+assert.deepEqual(moved.image, original.image);
+assert.notDeepEqual(moved.bounds, original.bounds);
+assert.ok(Math.abs(moved.bounds.north) < 0.05 && Math.abs(moved.bounds.west) < 0.05);
 assert.equal((await call("upload_template", { source: saved.source, requestKey: crypto.randomUUID() })).id, official.id);
 for (const [body, status] of [
   [padded, 200],

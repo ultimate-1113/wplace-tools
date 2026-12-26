@@ -23,10 +23,17 @@ function parseWplaceURL(urlStr) {
   } catch {
     throw new Error('URL形式が不正です');
   }
-  const lat = parseFloat(url.searchParams.get('lat'));
-  const lng = parseFloat(url.searchParams.get('lng'));
+  const coordinate = key => {
+    const text = url.searchParams.get(key)?.trim();
+    return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? Number(text) : NaN;
+  };
+  const lat = coordinate('lat');
+  const lng = coordinate('lng');
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
     throw new Error('URLに lat / lng が見つかりません');
+  }
+  if (Math.abs(lat) >= 90 || Math.abs(lng) > 180 || Math.abs(Math.sin(lat * Math.PI / 180)) === 1) {
+    throw new Error('緯度・経度を含む wplace URL を入力してください');
   }
   return { lat, lng };
 }
@@ -75,17 +82,22 @@ function llzToWorldPixel(lat, lng) {
 
 // ===== world(px) → mod座標（チャンクやタイル） =====
 function toLocal(px, py, modSize) {
-  const chunkX = Math.floor(px / modSize);
-  const chunkY = Math.floor(py / modSize);
-  const localX = ((px % modSize) + modSize) % modSize;
-  const localY = ((py % modSize) + modSize) % modSize;
-  return { chunkX, chunkY, x: Math.floor(localX), y: Math.floor(localY) };
+  // 小数のまま剰余に modSize を足すと、境界直前で次のマスに丸まる。
+  const x = Math.floor(px), y = Math.floor(py);
+  const chunkX = Math.floor(x / modSize);
+  const chunkY = Math.floor(y / modSize);
+  return { chunkX, chunkY, x: x - chunkX * modSize, y: y - chunkY * modSize };
 }
 
 // ===== wplace URL 生成 =====
 function toWplaceURL(worldX, worldY, zoom = 18) {
   const { lat, lng } = worldToLatLng(worldX, worldY);
   return `https://wplace.live/?lat=${lat}&lng=${lng}&zoom=${zoom}`;
+}
+
+// マスへのリンクだけ中心を使い、境界の逆投影誤差で隣のマスに飛ぶのを避ける。
+export function toPixelCenterURL(worldX, worldY, zoom = 18) {
+  return toWplaceURL(Math.floor(worldX) + 0.5, Math.floor(worldY) + 0.5, zoom);
 }
 
 // ===== 傾きセット =====
@@ -109,25 +121,25 @@ function chooseSlopes(m, set = SLOPE_SET) {
 function planPolylineWorld(start, end, slopeSet = SLOPE_SET, opts = {}) {
   const { order = 'auto', roundToInt = true } = opts;
 
-  let x0 = roundToInt ? Math.round(start.x) : start.x;
-  let y0 = roundToInt ? Math.round(start.y) : start.y;
-  let x1 = roundToInt ? Math.round(end.x)   : end.x;
-  let y1 = roundToInt ? Math.round(end.y)   : end.y;
+  let x0 = roundToInt ? Math.floor(start.x) : start.x;
+  const y0 = roundToInt ? Math.floor(start.y) : start.y;
+  let x1 = roundToInt ? Math.floor(end.x) : end.x;
+  const y1 = roundToInt ? Math.floor(end.y) : end.y;
 
   let flippedX = false;
   if (x1 < x0) { x0 = -x0; x1 = -x1; flippedX = true; }
 
   const dx = Math.abs(x1 - x0);
   const dy = Math.abs(y1 - y0);
-  if (dx === 0) {
+  if (dx === 0 || dy === 0) {
     const s = { x: (flippedX ? -x0 : x0), y: y0 };
     const e = { x: (flippedX ? -x1 : x1), y: y1 };
     return {
-      a: null, b: null, Na: 0, Nb: 0, bend: null,
+      a: dx === 0 ? null : 0, b: null, Na: dx, Nb: 0, bend: null,
       plannedEnd: e,
       polylineWorld: [s, e],
       polylineLocal: [toLocal(s.x, s.y, MOD_CHUNK), toLocal(e.x, e.y, MOD_CHUNK)],
-      errorPx: { dx: e.x - end.x, dy: e.y - end.y },
+      errorPx: { dx: 0, dy: 0 },
     };
   }
 
@@ -179,6 +191,7 @@ function planPolylineWorld(start, end, slopeSet = SLOPE_SET, opts = {}) {
 // ===== 実数傾き → 近似分数 [num, den] =====
 function slopeToFraction(m, set = SLOPE_SET) {
   const a = Math.abs(m);
+  if (a === 0) return [0, 1];
 
   let best = set[0];
   let bestErr = Math.abs(a - best);
@@ -213,7 +226,7 @@ function formatSlopeSigned(m, set = SLOPE_SET) {
 export function polylineSlopes(plan) {
   const slope = (a, b) => !a || !b || a.x === b.x
     ? null : formatSlopeSigned((b.y - a.y) / (b.x - a.x));
-  return { start: slope(plan.polylineWorld[0], plan.bend), end: slope(plan.bend, plan.plannedEnd) };
+  return { start: slope(plan.polylineWorld[0], plan.bend ?? plan.plannedEnd), end: slope(plan.bend, plan.plannedEnd) };
 }
 
 function buildDebugText(plan2) {
@@ -228,14 +241,14 @@ function buildDebugText(plan2) {
     const c = c4(pt), t = t1(pt);
     return [
       `＜${label}＞`,
-      `世界座標: (${pt.x}, ${pt.y})`,
+      `世界座標: (${Math.floor(pt.x)}, ${Math.floor(pt.y)})`,
       `チャンク座標: [${c.chunkX}, ${c.chunkY}] (${c.x}, ${c.y})`,
       `タイル座標:  [${t.chunkX}, ${t.chunkY}] (${t.x}, ${t.y})`
     ].join('\n');
   };
 
-  const dx = Math.round(plan2.errorPx.dx);
-  const dy = Math.round(plan2.errorPx.dy);
+  const dx = Math.floor(ePt.x) - Math.floor(ePt.x - plan2.errorPx.dx);
+  const dy = Math.floor(ePt.y) - Math.floor(ePt.y - plan2.errorPx.dy);
 
   return [
     `傾きaで進むx方向の距離：${plan2.Na}`,
@@ -331,32 +344,26 @@ function wplaceUrlToRoadUrls(urlStr, outZoom = 15) {
  * map座標（標準表示）3桁固定
  * ----------------------------------------------------- */
 function summarizeMap(pxInfo) {
-const c4 = toLocal(pxInfo.worldX, pxInfo.worldY, 4000);
-const mapX = (c4.x * 13 / 4000).toFixed(3);
-const mapY = (c4.y * 13 / 4000).toFixed(3);
-return `(${mapX}, ${mapY})`;
+  const c4 = toLocal(pxInfo.worldX, pxInfo.worldY, MOD_CHUNK);
+  const mapX = (c4.x * MAP_CHUNK / MOD_CHUNK).toFixed(3);
+  const mapY = (c4.y * MAP_CHUNK / MOD_CHUNK).toFixed(3);
+  return `(${mapX}, ${mapY})`;
 }
 
 /* -----------------------------------------------------
  * 詳細表示（世界座標整数版）
  * ----------------------------------------------------- */
 function summarizePointDetailed(label, pxInfo) {
-const x = Math.round(pxInfo.worldX);
-const y = Math.round(pxInfo.worldY);
-
-const c4 = toLocal(pxInfo.worldX, pxInfo.worldY, 4000);
-const t1 = toLocal(pxInfo.worldX, pxInfo.worldY, 1000);
-
-const mapX = (c4.x * 13 / 4000).toFixed(3);
-const mapY = (c4.y * 13 / 4000).toFixed(3);
-
-return [
+  const x = Math.floor(pxInfo.worldX), y = Math.floor(pxInfo.worldY);
+  const c4 = toLocal(x, y, MOD_CHUNK);
+  const t1 = toLocal(x, y, MOD_TILE);
+  return [
     `＜${label}＞`,
     `world(px): (${x}, ${y})`,
     `チャンク: [${c4.chunkX}, ${c4.chunkY}] (${c4.x}, ${c4.y})`,
     `タイル:   [${t1.chunkX}, ${t1.chunkY}] (${t1.x}, ${t1.y})`,
-    `map座標: (${mapX}, ${mapY})`
-].join("\n");
+    `map座標: ${summarizeMap(pxInfo)}`
+  ].join("\n");
 }
 
 /* =====================================================
@@ -477,12 +484,18 @@ function readIntLike(str) {
   if (!/^\d+$/.test(v)) return NaN;
   return Number(v);
 }
-function paintAmount(p1,p2,width,overlap,wrap) {
-  const raw = Math.abs(p2.worldX-p1.worldX);
-  if(raw>SCALE/2 && typeof wrap !== 'boolean') throw new Error('日付変更線を跨ぐか指定してください');
-  const dx=Math.round(raw>SCALE/2 && wrap ? SCALE-raw : raw);
-  const dy=Math.round(Math.abs(p2.worldY-p1.worldY));
-  return {dx,dy,requiredPx:(Math.max(dx,dy)-1)*width+Math.min(dx,dy)*overlap};
+
+export function pixelDistance(a, b) {
+  return Math.abs(Math.floor(b) - Math.floor(a));
+}
+
+function paintAmount(p1, p2, width, overlap, wrap) {
+  const raw = pixelDistance(p1.worldX, p2.worldX);
+  if (raw > SCALE / 2 && typeof wrap !== 'boolean') throw new Error('日付変更線を跨ぐか指定してください');
+  const dx = raw > SCALE / 2 && wrap ? SCALE - raw : raw;
+  const dy = pixelDistance(p1.worldY, p2.worldY);
+  const requiredPx = Math.max(0, Math.max(dx, dy) - 1) * width + Math.min(dx, dy) * overlap;
+  return { dx, dy, requiredPx };
 }
 
 export { MOD_CHUNK, MOD_TILE, ZOOM_BASE, SCALE, MAP_CHUNK, MAP_SCALE, ORIGIN, MAP_TOP_LEFT, MAP_BOTTOM_RIGHT, WEST_INDIA_X, EAST_INDIA_X, parseWplaceURL, worldToLatLng, llzToWorldPixel, toLocal, toWplaceURL, SLOPE_SET, chooseSlopes, planPolylineWorld, slopeToFraction, formatSlopeSigned, buildDebugText, roadUrlToWplaceUrl, isWithinRoadMapBounds, wplaceUrlToRoadUrls, summarizeMap, summarizePointDetailed, pad2, formatDateTimeYMDHM, parseDateTimeLocalInput, diffMinutes, calcFinishFromTwoPoints, readIntLike, paintAmount };

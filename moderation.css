@@ -1,0 +1,34 @@
+#moderation { grid-column: 1 / -1; min-width: 0; }
+.moderation { overflow-wrap: anywhere; }
+.moderation :is(.actions, p, h3):not(:empty) { margin-block: .45rem; }
+.moderation .actions { gap: .5rem; }
+.moderation > div:last-child > .actions:not(:empty) {
+  border-top: 1px solid var(--soft);
+  padding-top: .5rem;
+}
+.moderation select { width: auto; max-width: 100%; }
+.moderation small { color: var(--muted); }
+.moderation button, .submission-check button {
+  padding: .45rem .8rem;
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+  color: var(--accent);
+  background: var(--surface);
+  cursor: pointer;
+}
+.moderation button:hover, .submission-check button:hover { background: var(--tint); }
+.moderation button.destructive { color: #a82b21; }
+@media (prefers-color-scheme: dark) {
+  .moderation button.destructive { color: #ffa99f; }
+}
+.submission-check {
+  padding: 1.25rem;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--soft);
+  border-radius: .9rem;
+  text-align: center;
+}
+.submission-check::backdrop { background: #0c2322a8; }
+.submission-check div { min-height: 140px; min-width: 150px; }
+.submission-check button { margin-top: .75rem; }

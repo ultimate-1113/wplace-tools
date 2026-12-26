@@ -1,0 +1,212 @@
+async function api(path, options) {
+  const response = await fetch("/api/" + path, { cache: "no-store", ...options });
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error);
+  return data;
+}
+
+function element(tag, text, classes) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (classes) node.className = classes;
+  return node;
+}
+
+let loading;
+function turnstile() {
+  if (!loading) loading = new Promise((resolve, reject) => {
+    const script = element("script");
+    const fail = () => {
+      clearTimeout(timer);
+      script.remove();
+      loading = null;
+      reject(Error("送信確認サービスに接続できません"));
+    };
+    const timer = setTimeout(fail, 15000);
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.onerror = fail;
+    script.onload = () => {
+      if (!window.turnstile?.ready) return fail();
+      window.turnstile.ready(() => {
+        clearTimeout(timer);
+        resolve(window.turnstile);
+      });
+    };
+    document.head.append(script);
+  });
+  return loading;
+}
+
+async function challenge(sitekey, action) {
+  const dialog = element("dialog", null, "submission-check");
+  const widget = element("div");
+  const cancel = element("button", "キャンセル");
+  dialog.setAttribute("aria-label", "送信確認");
+  dialog.append(element("h2", "送信確認"), widget, cancel);
+  document.body.append(dialog);
+  let provider, handle, timeout;
+  try {
+    dialog.showModal();
+    return await new Promise((resolve, reject) => {
+      cancel.onclick = () => dialog.close();
+      dialog.onclose = () => reject(Error("送信をキャンセルしました"));
+      const fail = () => reject(Error("送信確認に失敗しました。もう一度お試しください"));
+      timeout = setTimeout(fail, 300000);
+      turnstile().then(service => {
+        if (!dialog.open) return;
+        provider = service;
+        handle = service.render(widget, {
+          sitekey, action, size: "compact", callback: resolve,
+          "error-callback": fail, "expired-callback": fail, "timeout-callback": fail,
+        });
+      }).catch(reject);
+    });
+  } finally {
+    clearTimeout(timeout);
+    if (handle != null) provider.remove(handle);
+    dialog.close();
+    dialog.remove();
+  }
+}
+
+function csrf(user) {
+  return user ? { "X-CSRF-Token": user.csrf } : {};
+}
+
+async function headersFor({ user, siteKey }, action) {
+  if (siteKey === false) throw Error("送信確認の設定が不完全です");
+  const headers = csrf(user);
+  if (siteKey) headers["X-Turnstile-Token"] = await challenge(siteKey, action);
+  return headers;
+}
+
+// The road designer can share without a mounted account panel.
+export async function submissionHeaders(listed) {
+  return headersFor(await api("auth/session"), listed ? "publish" : "share");
+}
+
+const reasons = { spam: "スパム", abuse: "不適切な内容", rights: "権利侵害", other: "その他" };
+
+export function mountModeration(container, id) {
+  const panel = element("section", null, "card moderation");
+  const account = element("div", null, "actions");
+  const current = element("div", null, "actions");
+  const list = element("div");
+  const status = element("p");
+  status.setAttribute("role", "status");
+  panel.append(account, current, status, list);
+  panel.hidden = true;
+  container.replaceChildren(panel);
+
+  function button(label, run) {
+    const node = element("button", label);
+    node.type = "button";
+    node.onclick = async () => {
+      node.disabled = true;
+      status.textContent = "";
+      try {
+        await run();
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        node.disabled = false;
+      }
+    };
+    return node;
+  }
+
+  async function init() {
+    const config = await api("auth/session");
+    const { user } = config;
+    async function post(action, target, reason) {
+      const headers = action === "report" ? await headersFor(config, "report") : csrf(user);
+      await api("moderation", {
+        method: "POST", headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ action, id: target, reason }),
+      });
+    }
+
+    function controls(row, target, hidden, reported) {
+      function add(action, label, prompt) {
+        const control = button(label, async () => {
+          if (!confirm(target + "\n" + prompt)) return;
+          await post(action, target);
+          if (target === id && action !== "dismiss") location.replace("/junctionTemplates");
+          else location.reload();
+        });
+        if (action === "delete") control.className = "destructive";
+        row.append(control);
+      }
+      if (reported) add("dismiss", "対応済み", "この投稿への通報をすべて閉じますか？");
+      if (!hidden) add("hide", "非公開にする", "共有リンクからも閲覧できなくなります。非公開にしますか？");
+      add("delete", "削除する", "本文を削除します。元に戻せません。よろしいですか？");
+    }
+
+    let revision = 0;
+    async function page(view, heading, offset = 0) {
+      const ticket = ++revision;
+      const data = await api(`moderation?view=${view}&offset=${offset}`);
+      if (revision !== ticket) return;
+      list.replaceChildren(element("h3", heading));
+      if (!data.items.length) list.append(element("p", "該当する投稿はありません"));
+      for (const item of data.items) {
+        const hidden = item.state === "hidden";
+        const row = element("div", null, "actions");
+        const name = element(hidden ? "span" : "a", item.name.trim() || item.id);
+        name.translate = false;
+        if (!hidden) name.href = "/junctionTemplates?id=" + encodeURIComponent(item.id);
+        const badge = hidden ? "非公開" : item.listed ? "公開" : "リンク限定";
+        row.append(name, element("small", badge));
+        if (item.reason) row.append(element("span", reasons[item.reason] + " × " + item.hits));
+        controls(row, item.id, hidden, item.reason);
+        list.append(row);
+      }
+      const paging = element("div", null, "actions");
+      if (offset) paging.append(button("前へ", () => page(view, heading, offset - 20)));
+      if (data.more) paging.append(button("次へ", () => page(view, heading, offset + data.items.length)));
+      list.append(paging);
+    }
+
+    if (user) {
+      const login = element("strong", "@" + user.login);
+      login.translate = false;
+      account.append(login, button("自分の投稿", () => page("mine", "自分の投稿")));
+      if (user.admin) account.append(button("通報一覧", () => page("reports", "通報一覧")));
+      account.append(button("ログアウト", async () => {
+        await api("auth/logout", { method: "POST", headers: csrf(user) });
+        location.reload();
+      }));
+    } else if (config.oauth) {
+      account.append(button("GitHubでログイン", async () => {
+        const result = await api("auth/login", {
+          method: "POST", headers: { "X-Requested-With": "moderation" },
+        });
+        location.assign(result.url);
+      }), element("small", "ログイン後に新規作成した投稿を管理できます。"));
+    }
+    panel.hidden = !account.childElementCount;
+    if (!/^[A-Za-z0-9_-]{16}$/.test(id)) return;
+    const access = await api("moderation?id=" + id);
+    if (access.manage) controls(current, id, access.hidden, false);
+    if (access.report) {
+      const reason = element("select");
+      reason.setAttribute("aria-label", "通報理由");
+      for (const [value, label] of Object.entries(reasons))
+        reason.append(new Option(label, value));
+      const send = button("この投稿を通報", async () => {
+        if (!confirm(id + "\nこの投稿を通報しますか？")) return;
+        await post("report", id, reason.value);
+        reason.remove();
+        send.remove();
+        status.textContent = "通報を受け付けました";
+      });
+      current.append(reason, send);
+    }
+    if (current.childElementCount) panel.hidden = false;
+  }
+
+  return init().catch(() => {
+    status.textContent = "一覧を取得できません";
+    panel.hidden = false;
+  });
+}

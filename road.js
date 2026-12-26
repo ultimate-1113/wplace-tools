@@ -1,37 +1,17 @@
 import { zlibSync } from "fflate";
-import {
-  parseWplaceURL,
-  llzToWorldPixel,
-  worldToLatLng,
-  SCALE,
-} from "./utils.js";
+import { worldToLatLng, SCALE } from "./utils.js";
 import { palette } from "./palette.js";
+import { MAX_LENGTH, TAU, number, point, spiral } from "./road-geometry.js";
+import { route } from "./road-paths.js";
+import { junction } from "./road-junctions.js";
+import { createStroke } from "./road-stroke.js";
 
-const TAU = 2 * Math.PI;
-const MAX_LENGTH = 32000;
-function number(v, min, max, label) {
-  if (!Number.isFinite(v) || v < min || v > max)
-    throw Error(label + "の範囲を確認してください");
-  return v;
-}
-function point(url) {
-  const { lat, lng } = parseWplaceURL(url);
-  const { worldX, worldY } = llzToWorldPixel(lat, lng);
-  return {
-    x: Math.floor(number(worldX, 0, SCALE, "経度")),
-    y: Math.floor(number(worldY, 0, SCALE - 1, "緯度")),
-  };
-}
-function line(points, a, b) {
+function lineSteps(a, b) {
   const steps = Math.ceil(2 * Math.hypot(b.x - a.x, b.y - a.y));
   if (steps > 2 * MAX_LENGTH) throw Error("作図区間を短くしてください");
-  for (let i = 1; i <= steps; i++)
-    points.push({
-      x: a.x + ((b.x - a.x) * i) / steps,
-      y: a.y + ((b.y - a.y) * i) / steps,
-    });
+  return steps;
 }
-function transition(params, r) {
+function transition(params, r, include) {
   const [a, p, b] = [params.start, params.intersection, params.end].map(point);
   const incoming = Math.atan2(p.y - a.y, p.x - a.x),
     outgoing = Math.atan2(b.y - p.y, b.x - p.x);
@@ -39,32 +19,8 @@ function transition(params, r) {
     Math.sin(outgoing - incoming),
     Math.cos(outgoing - incoming),
   );
-  const angle = Math.abs(turn),
-    sign = Math.sign(turn);
   const L = number(params.length, 0.5, MAX_LENGTH, "緩和区間長");
-  const arc = r * angle - L;
-  if (arc < 0 || angle > Math.PI - 1e-6)
-    throw Error("緩和区間長を短くするか、交点の位置を調整してください");
-  const total = 2 * L + arc,
-    steps = Math.ceil(total * 2);
-  if (total > MAX_LENGTH) throw Error("曲線を短くしてください");
-  // Integrate the tangent at each half step; curvature increases linearly, then mirrors on exit.
-  let x = 0,
-    y = 0;
-  const local = [{ x, y }];
-  for (let i = 0; i < steps; i++) {
-    const s = ((i + 0.5) * total) / steps;
-    const heading =
-      s < L
-        ? (s * s) / (2 * r * L)
-        : s <= L + arc
-          ? (s - L / 2) / r
-          : angle - (total - s) ** 2 / (2 * r * L);
-    x += (Math.cos(heading) * total) / steps;
-    y += (Math.sin(sign * heading) * total) / steps;
-    local.push({ x, y });
-  }
-  const setback = Math.hypot(x, y) / (2 * Math.cos(angle / 2));
+  const { local, x, y, steps, setback } = spiral(turn, r, L);
   if (
     setback >
     Math.min(Math.hypot(p.x - a.x, p.y - a.y), Math.hypot(b.x - p.x, b.y - p.y))
@@ -72,36 +28,68 @@ function transition(params, r) {
     throw Error("半径か緩和区間長を小さくしてください");
   const c = Math.cos(incoming),
     s = Math.sin(incoming);
-  const start = { x: p.x - setback * c, y: p.y - setback * s },
-    points = [a];
-  line(points, a, start);
-  for (const q of local)
-    points.push({
-      x: start.x + q.x * c - q.y * s,
-      y: start.y + q.x * s + q.y * c,
-    });
-  line(points, points.at(-1), b);
-  return points;
+  const start = { x: p.x - setback * c, y: p.y - setback * s };
+  const end = {
+    x: start.x + x * c - y * s,
+    y: start.y + x * s + y * c,
+  };
+  const entrySteps = lineSteps(a, start),
+    exitSteps = lineSteps(end, b);
+  // Store only distinct consecutive pixels, not a second floating-point path.
+  const cells = new Int32Array(2 * (entrySteps + steps + exitSteps + 2));
+  let used = 0;
+  function add(px, py) {
+    const x = Math.round(px),
+      y = Math.round(py);
+    if (used && cells[used - 2] === x && cells[used - 1] === y) return;
+    cells[used++] = x;
+    cells[used++] = y;
+    include(x, y);
+  }
+  function line(from, to, count) {
+    for (let i = 1; i <= count; i++)
+      add(
+        from.x + ((to.x - from.x) * i) / count,
+        from.y + ((to.y - from.y) * i) / count,
+      );
+  }
+  add(a.x, a.y);
+  line(a, start, entrySteps);
+  for (let i = 0; i < local.length; i += 2)
+    add(
+      start.x + local[i] * c - local[i + 1] * s,
+      start.y + local[i] * s + local[i + 1] * c,
+    );
+  add(end.x, end.y);
+  line(end, b, exitSteps);
+  return cells.subarray(0, used);
 }
-function centerline(p) {
-  const r = number(p.radius, 1, MAX_LENGTH, "半径");
-  if (p.kind === "clothoid") return transition(p, r);
-  if (!["circle", "arc"].includes(p.kind))
-    throw Error("図形を指定してください");
+function circularPath(p, r, include) {
   const center = point(p.center);
   const start =
     p.kind === "circle" ? 0 : number(p.startAngle, 0, 360, "開始角");
   const end = p.kind === "circle" ? 360 : number(p.endAngle, 0, 360, "終了角");
-  const sweep = (((end - start + 360) % 360 || 360) * TAU) / 360;
-  const steps = Math.ceil(r * sweep * 2);
+  const sweep = (end - start + 360) % 360 || 360;
+  const radians = (sweep * TAU) / 360;
+  const steps = Math.ceil(r * radians * 2);
   if (steps > 2 * MAX_LENGTH) throw Error("半径を小さくしてください");
-  return Array.from({ length: steps + 1 }, (_, i) => {
-    const angle = (start * TAU) / 360 + (sweep * i) / steps;
-    return {
-      x: center.x + r * Math.sin(angle),
-      y: center.y - r * Math.cos(angle),
-    };
-  });
+  // Between cardinal directions both coordinates are monotone. Use the
+  // original sample grid, not the exact extrema, before rounding to pixels.
+  function sample(i) {
+    const angle = (start * TAU) / 360 + (radians * i) / steps;
+    include(
+      Math.round(center.x + r * Math.sin(angle)),
+      Math.round(center.y - r * Math.cos(angle)),
+    );
+  }
+  sample(0);
+  sample(steps);
+  for (let a = Math.ceil(start / 90) * 90; a < start + sweep; a += 90) {
+    const i = ((a - start) * steps) / sweep;
+    sample(Math.floor(i));
+    sample(Math.ceil(i));
+  }
+  return { center, start, sweep, r };
 }
 const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
   let n = i;
@@ -156,23 +144,39 @@ export function generateRoad(p) {
   const colors = [p.color ?? palette.Yellow, p.edgeColor ?? palette.Gold];
   if (colors.some((c) => !Object.values(palette).includes(c)))
     throw Error("道路色を選択してください");
-  const path = centerline(p),
-    cells = [];
-  for (const p of path) {
-    const x = Math.round(p.x),
-      y = Math.round(p.y);
-    if (x !== cells.at(-1)?.x || y !== cells.at(-1)?.y) cells.push({ x, y });
-  }
+  const spacing = number(p.spacing ?? 0, 0, MAX_LENGTH, "並行間隔");
+  if (!Number.isInteger(spacing) || (spacing && spacing <= width))
+    throw Error("並行間隔は0か道路幅より大きい整数で指定してください");
+  const offset = spacing / 2;
   const half = Math.floor(width / 2);
   let left = Infinity,
     top = Infinity,
     right = -Infinity,
     bottom = -Infinity;
-  for (const { x, y } of cells) {
+  function include(x, y) {
     left = Math.min(left, x - half);
     top = Math.min(top, y - half);
     right = Math.max(right, x + width - 1 - half);
     bottom = Math.max(bottom, y + width - 1 - half);
+  }
+  let cells, stroke, circles;
+  if (p.kind === "circle" || p.kind === "arc") {
+    const r = number(p.radius, 1, MAX_LENGTH, "半径");
+    if (r - offset < 1 || r + offset > MAX_LENGTH)
+      throw Error("並行間隔と半径を確認してください");
+    circles = (offset ? [r - offset, r + offset] : [r]).map((radius) =>
+      circularPath(p, radius, include),
+    );
+  } else if (p.kind === "clothoid" && !offset) {
+    cells = transition(p, number(p.radius, 1, MAX_LENGTH, "半径"), include);
+  } else {
+    stroke = createStroke(include, overlap, width);
+    if (["line", "polyline", "clothoid"].includes(p.kind)) {
+      route(p, offset, stroke.begin);
+    } else if (["roundabout", "cloverleaf", "trumpet"].includes(p.kind)) {
+      if (spacing) throw Error("ジャンクションに並行間隔は指定できません");
+      junction(p, width, stroke.begin);
+    } else throw Error("図形を指定してください");
   }
   const w = right - left + 1,
     h = bottom - top + 1;
@@ -186,72 +190,88 @@ export function generateRoad(p) {
     throw Error("範囲を小さくするか、世界の端から離してください");
   const rows = new Uint8Array((w + 1) * h);
   // Reflect one octant to keep stair steps and both road edges symmetric.
-  function circularStroke(inset, index) {
-    const c = point(p.center),
-      r = p.radius;
-    const start = p.startAngle ?? 0,
-      sweep = (p.endAngle - start + 360) % 360 || 360;
-    let previous = Math.round(r);
-    for (
-      let u = 0;
-      u <= Math.min(Math.ceil(r), Math.ceil(r / Math.SQRT2) + width + 1);
-      u++
-    ) {
-      const v = Math.round(Math.sqrt(Math.max(0, r * r - u * u)));
+  function circularStroke({ center, start, sweep, r }) {
+    const cx = center.x - left,
+      cy = center.y - top;
+    function plot(dx, dy, index) {
+      const x = cx + dx,
+        y = cy + dy;
+      if (x < 0 || x >= w || y < 0 || y >= h) return;
+      if (sweep < 360) {
+        const angle = ((Math.atan2(dx, -dy) * 360) / TAU - start + 720) % 360;
+        if (angle > sweep) return;
+      }
+      rows[y * (w + 1) + 1 + x] = index;
+    }
+    // u = min(|dx|, |dy|). Skip octant samples outside the image even
+    // after reflection, but use the preceding sample for the first overlap.
+    const first = Math.min(
+      Math.max(0, -cx, cx - w + 1),
+      Math.max(0, -cy, cy - h + 1),
+    );
+    const limit = Math.min(
+      Math.ceil(r),
+      Math.ceil(r / Math.SQRT2) + width + 1,
+      Math.max(cx, w - 1 - cx),
+      Math.max(cy, h - 1 - cy),
+    );
+    const ordinate = (u) => Math.round(Math.sqrt(Math.max(0, r * r - u * u)));
+    let previous = first ? ordinate(first - 1) : Math.round(r);
+    for (let u = first; u <= limit; u++) {
+      const v = ordinate(u);
       const extra = overlap && v !== previous ? 1 : 0;
       previous = v;
-      for (
-        let t = v - half + inset;
-        t <= v + width - 1 - half - inset + extra;
-        t++
-      ) {
-        if (t < u) continue;
-        for (const [dx, dy] of [
-          [u, t],
-          [t, u],
-          [-u, t],
-          [-t, u],
-          [u, -t],
-          [t, -u],
-          [-u, -t],
-          [-t, -u],
-        ]) {
-          const angle = ((Math.atan2(dx, -dy) * 360) / TAU - start + 720) % 360;
-          if (p.kind === "arc" && angle > sweep) continue;
-          const x = c.x + dx - left,
-            y = c.y + dy - top;
-          if (x >= 0 && x < w && y >= 0 && y < h)
-            rows[y * (w + 1) + 1 + x] = index;
-        }
+      const lo = v - half,
+        hi = lo + width - 1 + extra;
+      // Each reflected pixel has a unique sorted pair of absolute offsets.
+      for (let t = Math.max(u, lo); t <= hi; t++) {
+        const index =
+          width > 2 * edge && t >= lo + edge && t <= hi - edge ? 1 : 2;
+        plot(u, t, index);
+        plot(t, u, index);
+        plot(-u, t, index);
+        plot(-t, u, index);
+        plot(u, -t, index);
+        plot(t, -u, index);
+        plot(-u, -t, index);
+        plot(-t, -u, index);
       }
     }
   }
-  function stroke(inset, index) {
-    if (p.kind !== "clothoid") {
-      circularStroke(inset, index);
-      return;
-    }
-    for (let i = 0; i < cells.length; i++) {
-      const pt = cells[i],
-        prev = cells[Math.max(0, i - 1)],
-        next = cells[Math.min(i + 1, cells.length - 1)];
-      const vertical = Math.abs(next.y - prev.y) > Math.abs(next.x - prev.x);
+  function clothoidStroke(inset, index) {
+    for (let i = 0; i < cells.length; i += 2) {
+      const x = cells[i],
+        y = cells[i + 1],
+        prev = Math.max(0, i - 2),
+        next = Math.min(i + 2, cells.length - 2);
+      const dx = x - cells[prev],
+        dy = y - cells[prev + 1];
+      const vertical =
+        Math.abs(cells[next + 1] - cells[prev + 1]) >
+        Math.abs(cells[next] - cells[prev]);
       let lo = -half + inset,
         hi = width - 1 - half - inset;
-      if (overlap && pt.x !== prev.x && pt.y !== prev.y) {
-        if ((vertical ? pt.x - prev.x : pt.y - prev.y) > 0) lo--;
+      if (overlap && dx && dy) {
+        if ((vertical ? dx : dy) > 0) lo--;
         else hi++;
       }
-      for (let t = lo; t <= hi; t++) {
-        const x = pt.x - left + (vertical ? t : 0),
-          y = pt.y - top + (vertical ? 0 : t);
-        if (x >= 0 && x < w && y >= 0 && y < h)
-          rows[y * (w + 1) + 1 + x] = index;
-      }
+      const offset = vertical ? x - left : y - top;
+      lo = Math.max(lo, -offset);
+      hi = Math.min(hi, (vertical ? w : h) - 1 - offset);
+      const stride = vertical ? 1 : w + 1;
+      let pos = (y - top) * (w + 1) + 1 + x - left + lo * stride;
+      for (let t = lo; t <= hi; t++, pos += stride) rows[pos] = index;
     }
   }
-  stroke(0, 2);
-  if (width > 2 * edge) stroke(edge, 1);
+  if (circles) {
+    for (const circle of circles) circularStroke(circle);
+  } else if (stroke) {
+    stroke.paint(rows, w, h, left, top, edge);
+  } else {
+    // At bends the interior of one cross-section can cover another's edge.
+    if (edge) clothoidStroke(0, 2);
+    if (width > 2 * edge) clothoidStroke(edge, 1);
+  }
   const nw = worldToLatLng(left, top),
     se = worldToLatLng(right + 1, bottom + 1);
   return {
