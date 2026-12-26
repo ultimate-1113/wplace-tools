@@ -17,11 +17,12 @@ const official = "irJkh26b4BwCLtlQ";
 const uuid = () => crypto.randomUUID();
 
 // Run the real migrations and SQL, wrapping node:sqlite with D1's result shapes.
-function setup(t, beforeUpgrade) {
+function setup(t, beforeUpgrade, beforeCompact) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   for (const file of readdirSync(migrations).filter(f => f.endsWith(".sql")).sort()) {
     if (file.startsWith("0007")) beforeUpgrade?.(sql);
+    if (file.startsWith("0008") && beforeCompact?.(sql) === false) break;
     sql.exec(readFileSync(new URL(file, migrations), "utf8"));
   }
   const DB = {
@@ -95,6 +96,45 @@ test("catalog: literal search, official first, pagination, ids are a public-only
     assert.equal((await call("templates?" + query)).status, 400, query);
 });
 
+test("0008 preserves live limits and single-use tokens, and bounds each cleanup", async t => {
+  const { sql } = setup(t, null, db => {
+    db.exec(`INSERT INTO submission_limits VALUES
+      ('previous',20,unixepoch()+55), ('token:active',1,unixepoch()+260), ('expired',1,1)`);
+  });
+  assert.equal(sql.prepare("SELECT hits FROM submission_limits WHERE bucket='previous'").get().hits, 20);
+  assert.equal(sql.prepare("SELECT count(*) n FROM submission_limits").get().n, 2);
+  assert.equal(sql.prepare(`INSERT INTO submission_limits VALUES('token:active',1,unixepoch()+300)
+    ON CONFLICT DO NOTHING`).run().changes, 0);
+  assert.equal(sql.prepare("SELECT name FROM sqlite_schema WHERE name='templates_catalog'").get(), undefined);
+  assert.ok(sql.prepare("SELECT name FROM sqlite_schema WHERE name='templates_public_catalog'").get());
+  sql.exec(`WITH RECURSIVE seq(i) AS (
+      VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<40
+    ) INSERT INTO submission_limits SELECT 'old-'||i,1,unixepoch()+120 FROM seq;
+    UPDATE submission_limits SET expires_at=1 WHERE bucket LIKE 'old-%';`);
+  const count = () => sql.prepare("SELECT count(*) n FROM submission_limits WHERE expires_at=1").get().n;
+  sql.exec("INSERT INTO submission_limits VALUES ('new',1,unixepoch()+45)");
+  assert.equal(count(), 8);
+  sql.exec("UPDATE submission_limits SET hits=2 WHERE bucket='new'");
+  assert.equal(count(), 8);
+  sql.exec("INSERT INTO submission_limits VALUES ('another',1,unixepoch()+45)");
+  assert.equal(count(), 0);
+});
+
+test("new code supports 0007 during rollout without restarting a rate window", async t => {
+  const { sql, source, submit } = setup(t, null, () => false);
+  const now = Math.floor(Date.now() / 60000) * 60 + 5;
+  t.mock.method(Date, "now", () => now * 1000);
+  sql.function("unixepoch", () => Math.floor(Date.now() / 1000));
+  const body = source("rollout");
+  const headers = { "Idempotency-Key": uuid() };
+  const { id } = await (await submit(body, headers)).json();
+  assert.ok(id);
+  sql.exec(readFileSync(new URL("0008_compact_writes.sql", migrations), "utf8"));
+  assert.equal((await (await submit(body, headers)).json()).id, id);
+  assert.equal(sql.prepare("SELECT hits FROM submission_limits").get().hits, 2);
+  assert.equal((await submit(source("changed"), headers)).status, 409);
+});
+
 test("legacy IDs survive migration; retries are bounded, atomic and never reassign ownership", async t => {
   const old = uuid(), legacy = "legacy1234567890";
   const { DB, sql, original, source } = setup(t, db => {
@@ -135,6 +175,8 @@ test("REST preserves UTF-8 byte limits, anonymous flows and direct reads without
   assert.equal(response.status, 200);
   const { id } = await response.json();
   assert.equal(await (await call("templates/" + id)).text(), exact);
+  assert.equal((await call("templates/" + id)).headers.get("X-Template-Official"), "0");
+  assert.equal((await call("templates/" + official)).headers.get("X-Template-Official"), "1");
   assert.equal((await submit(exact + " ")).status, 413);
   assert.equal((await submit(text, { "Content-Length": LIMIT + 1 })).status, 413);
   assert.equal((await submit(new Uint8Array([0xff]))).status, 400);
@@ -174,6 +216,7 @@ async function rpc(env, source, headers, extra = {}) {
 test("MCP and REST share an atomic D1 budget independent of X-Forwarded-For", async t => {
   const { env, sql, source, submit, act } = setup(t);
   t.mock.method(Date, "now", () => 1800000000100);
+  sql.function("unixepoch", () => Math.floor(Date.now() / 1000));
   const headers = { "CF-Connecting-IP": "192.0.2.1" };
   const body = source("road");
   const result = await rpc(env, body, headers);

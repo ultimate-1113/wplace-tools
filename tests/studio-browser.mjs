@@ -16,11 +16,23 @@ const action = id => page.locator('[data-id="' + id + '"]');
 const file = () => page.locator("#download").evaluate(async a => (await fetch(a.href)).json());
 const official = "irJkh26b4BwCLtlQ";
 try {
+  const requests = [];
+  page.on("request", r => {
+    const path = new URL(r.url()).pathname;
+    if (path.startsWith("/api/")) requests.push(path);
+  });
   await page.goto(host + "/junctionTemplates?id=" + official);
   await page.locator("#catalog .official-badge").first().waitFor();
+  await page.waitForSelector("#preview");
+  await page.check("#thumbnails");
+  await page.waitForFunction(() => document.querySelector("#catalog img")?.naturalWidth === 97);
+  await page.uncheck("#thumbnails");
+  await page.check("#thumbnails");
+  assert.equal(requests.filter(p => p === "/api/templates").length, 1);
+  assert.equal(requests.filter(p => p === "/api/templates/" + official).length, 1);
+  assert.equal(requests.includes("/api/moderation"), false);
   await page.fill("#search", "ラウンドアバウト");
   await page.check("#officialOnly");
-  await page.check("#thumbnails");
   await page.waitForFunction(() => document.querySelector("#catalog img")?.naturalWidth === 97);
   await page.locator(".catalog-row button").first().click();
   await page.selectOption("#scope", "favorites");

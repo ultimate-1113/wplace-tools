@@ -8,14 +8,12 @@ export async function rateLimit(request, env, kind) {
   const expires = now - now % 60 + 60;
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   const bucket = await hash(JSON.stringify([env.RATE_LIMIT_SECRET, kind, expires, ip]));
-  const [, result] = await env.DB.batch([
-    env.DB.prepare(`DELETE FROM submission_limits WHERE rowid IN (
-      SELECT rowid FROM submission_limits WHERE expires_at<=? ORDER BY expires_at LIMIT 32)`).bind(now),
-    env.DB.prepare(`INSERT INTO submission_limits(bucket,hits,expires_at) VALUES(?,1,?)
-      ON CONFLICT(bucket) DO UPDATE SET hits=hits+1 WHERE hits<? RETURNING hits`)
-      .bind(bucket, expires, maximum[kind]),
-  ]).catch(() => { throw new HttpError(503, "送信回数を確認できません"); });
-  if (!result.results.length)
+  // An implicit conflict target works with both 0007's bucket and 0008's window key.
+  const row = await env.DB.prepare(`INSERT INTO submission_limits(bucket,hits,expires_at) VALUES(?,1,?)
+    ON CONFLICT DO UPDATE SET hits=hits+1 WHERE hits<? RETURNING hits`)
+    .bind(bucket, expires, maximum[kind]).first()
+    .catch(() => { throw new HttpError(503, "送信回数を確認できません"); });
+  if (!row)
     throw new HttpError(429, `送信回数の上限です。${expires - now}秒後に再試行してください`, expires - now);
 }
 

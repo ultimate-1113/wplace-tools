@@ -2,7 +2,7 @@ import "./menu.js";
 import { show, message, submitTemplate, invalidate } from "./template-view.js";
 import { LIMIT, parseTemplate } from "./template.js";
 import { placeTemplate } from "./placement.js";
-import { loadCatalog } from "./catalog.js";
+import { initCatalog, loadCatalog } from "./catalog.js";
 import { onRestore, saveDraft } from "./studio.js";
 const placement = document.getElementById("placement");
 const note = document.getElementById("publishNote");
@@ -13,6 +13,7 @@ function openTemplate(text) {
   original = { text, template };
   position = "";
   placement.value = "";
+  return template;
 }
 placement.oninput = () => {
   const url = placement.value.trim();
@@ -129,13 +130,13 @@ async function loadTemplate() {
   if (!/^[A-Za-z0-9_-]{16}$/.test(id)) throw Error("テンプレートが見つかりません");
   const response = await fetch("/api/templates/" + id);
   if (!response.ok) throw Error("テンプレートが見つかりません");
+  const flag = response.headers.get("X-Template-Official");
   const text = await response.text();
-  if (version === 0) {
-    openTemplate(text);
-  }
+  const image = version === 0 ? openTemplate(text).image.dataUrl : null;
+  return { image, official: flag === "1" ? true : flag === "0" ? false : undefined };
 }
-loadCatalog();
-loadTemplate().catch(err => { if (!version) message(err.message); });
+const opened = loadTemplate().catch(err => { if (!version) message(err.message); });
+initCatalog(opened);
 import("./moderation.js")
-  .then(({ mountModeration }) => mountModeration(el("moderation"), id))
+  .then(({ mountModeration }) => mountModeration(el("moderation"), id, opened))
   .catch(() => { el("moderation").textContent = "投稿管理を読み込めません"; });

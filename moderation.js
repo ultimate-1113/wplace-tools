@@ -87,7 +87,7 @@ export async function submissionHeaders(listed) {
 
 const reasons = { spam: "スパム", abuse: "不適切な内容", rights: "権利侵害", other: "その他" };
 
-export function mountModeration(container, id) {
+export function mountModeration(container, id, opened) {
   const panel = element("section", null, "card moderation");
   const account = element("div", null, "actions");
   const current = element("div", null, "actions");
@@ -186,7 +186,10 @@ export function mountModeration(container, id) {
     }
     panel.hidden = !account.childElementCount;
     if (!/^[A-Za-z0-9_-]{16}$/.test(id)) return;
-    const access = await api("moderation?id=" + id);
+    // Only anonymous viewers can infer all their controls from a successful read.
+    // Actual reports and mutations always check current permissions server-side.
+    const official = user ? undefined : (await opened)?.official;
+    const access = typeof official === "boolean" ? { report: !official } : await api("moderation?id=" + id);
     if (access.manage) controls(current, id, access.hidden, false);
     if (access.report) {
       const reason = element("select");

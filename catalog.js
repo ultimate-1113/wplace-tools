@@ -2,7 +2,7 @@ const el = id => document.getElementById(id);
 const catalog = el("catalog");
 const current = new URLSearchParams(location.search).get("id");
 const pageSize = 12;
-let offset = 0, pending, observer, timer;
+let offset = 0, pending, observer, timer, opened;
 
 function readList(key) {
   try {
@@ -36,13 +36,7 @@ function createRow(item, favorites) {
     link.setAttribute("aria-current", "page");
     remember(item.id);
   }
-  if (observer) {
-    const img = new Image(40, 40);
-    img.alt = "";
-    img.dataset.id = item.id;
-    link.append(img);
-    observer.observe(img);
-  }
+  link.dataset.id = item.id;
   const title = document.createElement("bdi");
   title.translate = false;
   title.textContent = item.name.trim() || item.id;
@@ -75,19 +69,47 @@ function createRow(item, favorites) {
   return row;
 }
 
-function watchImages(signal) {
-  return new IntersectionObserver(entries => {
+async function thumbnail(id, signal) {
+  if (id === current) {
+    const image = (await opened)?.image;
+    if (image) return image;
+  }
+  const response = await fetch("/api/templates/" + id, { signal });
+  if (response.ok) return (await response.json()).image?.dataUrl;
+}
+
+function updateImages() {
+  const show = el("thumbnails").checked;
+  const { signal } = pending;
+  observer?.disconnect();
+  if (show) observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
-      if (!isIntersecting || signal.aborted) continue;
+      if (!isIntersecting || signal.aborted || target.hidden || target.dataset.loading) continue;
       observer.unobserve(target);
-      fetch("/api/templates/" + target.dataset.id, { signal })
-        .then(r => r.ok ? r.json() : null)
-        .then(file => {
-          if (file?.image?.dataUrl?.startsWith("data:image/png;base64,"))
-            target.src = file.image.dataUrl;
-        }).catch(() => { /* Names stay usable without thumbnails. */ });
+      target.dataset.loading = "1";
+      thumbnail(target.parentElement.dataset.id, signal)
+        .then(src => {
+          if (!signal.aborted && src?.startsWith("data:image/png;base64,")) target.src = src;
+        }).catch(() => { /* Names stay usable without thumbnails. */ })
+        .finally(() => { delete target.dataset.loading; });
     }
   }, { root: catalog });
+  for (const link of catalog.querySelectorAll("a[data-id]")) {
+    let img = link.querySelector("img");
+    if (!img && show) {
+      img = new Image(40, 40);
+      img.alt = "";
+      link.prepend(img);
+    }
+    if (!img) continue;
+    img.hidden = !show;
+    if (show && !img.hasAttribute("src")) observer.observe(img);
+  }
+}
+
+export function initCatalog(initial) {
+  opened = initial;
+  loadCatalog();
 }
 
 export async function loadCatalog() {
@@ -112,11 +134,11 @@ export async function loadCatalog() {
     }
     if (signal.aborted) return;
     if (ids) items = items.sort((a,b) => ids.indexOf(a.id) - ids.indexOf(b.id)).slice(offset);
-    observer = el("thumbnails").checked ? watchImages(signal) : null;
     const favorites = readList("favorites");
     const rows = items.slice(0, pageSize).map(item => createRow(item, favorites));
     catalog.replaceChildren(...(rows.length ? rows : ["登録されているテンプレートはありません。"]));
     catalog.scrollTop = 0;
+    updateImages();
     el("prev").disabled = !offset;
     el("next").disabled = items.length <= pageSize;
     el("pageNo").value = 1 + offset / pageSize;
@@ -141,6 +163,6 @@ el("search").oninput = () => {
   timer = setTimeout(reload, 200);
 };
 el("scope").onchange = el("officialOnly").onchange = reload;
-el("thumbnails").onchange = loadCatalog;
+el("thumbnails").onchange = updateImages;
 el("prev").onclick = () => { offset = Math.max(0, offset - pageSize); loadCatalog(); };
 el("next").onclick = () => { offset += pageSize; loadCatalog(); };

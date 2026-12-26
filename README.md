@@ -34,7 +34,27 @@ npx wrangler pages dev dist --d1 DB=local-DB
 
 追加の確認は `node --test tests/offline.test.mjs`、`node tests/i18n-browser.js`、ローカル Pages 起動後に `node tests/studio-browser.mjs` と `node tests/offline-browser.mjs` を実行します。`EDITOR_BROWSER=1`、`STORAGE_BROWSER=1` を環境変数に設定すると `npm test` に Chrome での編集・投稿管理テストも含まれます。
 
-`0006_public_catalog.sql` は公開一覧の索引、`0007_moderation.sql` は投稿管理、通報、再送キー、回数制限などを追加します。デプロイ前に各環境で未適用分を順番に適用します。旧版は非公開状態を判定しないため、同じ DB に接続したままにしないでください。切り替え手順、任意の GitHub ログインと Turnstile の設定は [投稿管理の運用](MODERATION.md) を参照してください。
+`0006_public_catalog.sql` は公開一覧の索引、`0007_moderation.sql` は投稿管理、通報、再送キー、回数制限などを追加します。**既存の 0007 環境は、先に新しい Functions をデプロイし、その後に 0008 を適用します。** 新規 DB は全件を先に適用できます。切り替え手順、任意の GitHub ログインと Turnstile の設定は [投稿管理の運用](MODERATION.md) を参照してください。
+
+### D1 の計測
+
+グローバルに Wrangler をインストールした環境では、以下の PowerShell コマンドで一時ローカル DB に対する SQL 本数、読み書き行数、本文のバインド量を確認できます。リモート DB や既存のローカルデータには接続しません。
+
+```powershell
+$env:NODE_PATH = npm root -g
+node tests/d1-metrics.mjs
+```
+
+Wrangler 4.88.0 のローカル計測例（Turnstile なし、匿名、同一 IP、同一分内、期限切れの掃除なし）。SQL 本数はバッチ内の各文を数えます。行数は [D1 のメタデータ](https://developers.cloudflare.com/d1/worker-api/return-object/) で、実際の料金や本番の処理時間を示すものではありません。
+
+| 操作 | SQL 本数 旧→新 | 読取行 旧→新 | 書込行 旧→新 |
+| --- | ---: | ---: | ---: |
+| 最初の公開 | 6→3 | 10→8 | 10→7 |
+| 同じキーで再送 | 6→4 | 12→10 | 1→1 |
+| 同じ本文・別キー | 6→4 | 12→10 | 3→3 |
+| 同じ分内にリンク限定で新規共有 | 6→3 | 11→7 | 7→6 |
+
+新規投稿では、最大 1,500,000 バイトの本文を D1 に渡すのは1回です。再送・重複・旧キーの照合は、本文と公開範囲の完全一致を確認するため、保存バッチ後に追加で1回問い合わせます。
 
 Pages の本番とプレビューには互換フラグ `nodejs_compat` を設定します。.wplace は UTF-8 で1,500,000バイトまでです。サイトの「アップロードして一覧に公開」または MCP の `upload_template` で一般投稿できます。「共有リンクを発行」と `share_template` はリンク限定です。公式マークは運営が D1 の official を1に設定した作品にだけ付きます。
 

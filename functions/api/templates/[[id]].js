@@ -1,4 +1,4 @@
-import { catalog, get, share } from "../../../server/storage.js";
+import { catalog, getTemplate, share } from "../../../server/storage.js";
 import { errorResponse, readText } from "../../../server/http.js";
 import { mutationUser } from "../../../server/auth.js";
 import { guardSubmission } from "../../../server/submission.js";
@@ -13,10 +13,12 @@ export async function onRequest({ request, params, env }) {
         if (query.has("ids")) options.ids = options.ids === "" ? [] : options.ids.split(",");
         return Response.json(await catalog(env.DB, options));
       }
-      return new Response(await get(env.DB, id), {
+      const { source, official } = await getTemplate(env.DB, id);
+      return new Response(source, {
         headers: {
           "Content-Type": "application/json; charset=utf-8",
           "X-Content-Type-Options": "nosniff",
+          "X-Template-Official": String(official),
         },
       });
     }

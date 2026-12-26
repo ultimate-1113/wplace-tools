@@ -42,15 +42,19 @@ export async function catalog(db, { q = "", official = false, limit = 50, offset
   return results.map(row => ({ ...row, official: !!row.official }));
 }
 
-export async function get(db, id) {
+export async function getTemplate(db, id) {
   if (!validId(id)) throw new HttpError(404, "テンプレートが見つかりません");
   const row = await db
-    .prepare("SELECT source FROM templates WHERE id=? AND state='active'")
+    .prepare("SELECT source,official FROM templates WHERE id=? AND state='active'")
     .bind(id)
     .first()
     .catch(storageError);
   if (!row) throw new HttpError(404, "テンプレートが見つかりません");
-  return row.source;
+  return row;
+}
+
+export async function get(db, id) {
+  return (await getTemplate(db, id)).source;
 }
 
 export async function share(db, source, key, listed = false, ownerId = null) {
@@ -67,9 +71,7 @@ export async function share(db, source, key, listed = false, ownerId = null) {
   const retry = await digest(key);
   // Reserve the key and create the body in one transaction;
   // a duplicate (even an anonymous or official one) never acquires a new owner.
-  const [, , , result] = await db.batch([
-    db.prepare(`DELETE FROM template_retries WHERE key_hash IN (
-      SELECT key_hash FROM template_retries WHERE expires_at<=unixepoch() ORDER BY expires_at LIMIT 32)`),
+  const [, inserted] = await db.batch([
     db.prepare(`INSERT INTO template_retries(key_hash,template_id,expires_at)
       SELECT ?,?,unixepoch()+86400
       WHERE NOT EXISTS(SELECT 1 FROM template_requests WHERE request_key=?)
@@ -80,15 +82,18 @@ export async function share(db, source, key, listed = false, ownerId = null) {
     db.prepare(`INSERT INTO templates(id,request_key,name,source,listed,owner_id)
       SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM template_retries
         WHERE key_hash=? AND template_id=? AND expires_at>unixepoch())
-      ON CONFLICT(id) DO NOTHING`).bind(id, ":" + id, t.name, source, Number(listed), ownerId, retry, id),
-    db.prepare(`SELECT id,(source=? AND listed=?) AS matches FROM templates
-      WHERE state='active' AND id=COALESCE(
-        (SELECT template_id FROM template_requests WHERE request_key=?),
-        (SELECT id FROM templates WHERE request_key=?),
-        (SELECT template_id FROM template_retries WHERE key_hash=? AND expires_at>unixepoch()))`)
-      .bind(source, Number(listed), key, key, retry),
+      ON CONFLICT(id) DO NOTHING RETURNING id`)
+      .bind(id, ":" + id, t.name, source, Number(listed), ownerId, retry, id),
   ]).catch(storageError);
-  const saved = result.results[0];
+  // A fresh insert already proves the bytes and visibility. Only collisions,
+  // retries and legacy keys need a second, byte-for-byte comparison.
+  if (inserted.results.length) return inserted.results[0].id;
+  const saved = await db.prepare(`SELECT id,(source=? AND listed=?) AS matches FROM templates
+    WHERE state='active' AND id=COALESCE(
+      (SELECT template_id FROM template_requests WHERE request_key=?),
+      (SELECT id FROM templates WHERE request_key=?),
+      (SELECT template_id FROM template_retries WHERE key_hash=? AND expires_at>unixepoch()))`)
+    .bind(source, Number(listed), key, key, retry).first().catch(storageError);
   if (!saved?.matches)
     throw new HttpError(409, "共有IDまたは再送キーを使用できません");
   return saved.id;
