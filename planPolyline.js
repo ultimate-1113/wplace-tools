@@ -1,6 +1,6 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { parseWplaceURL, llzToWorldPixel, toPixelCenterURL, SLOPE_SET, planPolylineWorld, polylineSlopes, buildDebugText } from './utils.js';
+import { worldPixelFromURL, toPixelCenterURL, SLOPE_SET, planPolylineWorld, polylineSlopes, buildDebugText } from './utils.js';
 const form = document.getElementById('plan-form');
 
 setupCalculator(form, 'URLの解析または計算でエラー: ', () => {
@@ -8,11 +8,8 @@ setupCalculator(form, 'URLの解析または計算でエラー: ', () => {
   const endUrl   = document.getElementById('endUrlInput').value.trim();
   const order    = document.getElementById('order').value;
 
-  const { lat: sLat, lng: sLng } = parseWplaceURL(startUrl);
-  const { lat: eLat, lng: eLng } = parseWplaceURL(endUrl);
-
-  const p1 = llzToWorldPixel(sLat, sLng);
-  const p2 = llzToWorldPixel(eLat, eLng);
+  const p1 = worldPixelFromURL(startUrl);
+  const p2 = worldPixelFromURL(endUrl);
 
   const plan2 = planPolylineWorld(
     { x: p1.worldX, y: p1.worldY },

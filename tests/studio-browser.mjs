@@ -182,6 +182,7 @@ try {
   await page.selectOption("#corner", "sharp");
   await page.fill("#points", points.join("\n"));
   await page.click(".design-settings button:first-of-type");
+  await page.waitForSelector(".design-settings input:visible");
   const longRoute = await page.inputValue(".design-settings input");
   assert.ok(Buffer.byteLength(longRoute) < 2048);
   assert.equal(new URL(longRoute).search, "");

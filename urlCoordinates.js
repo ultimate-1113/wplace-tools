@@ -1,13 +1,12 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { parseWplaceURL, llzToWorldPixel, summarizePointDetailed } from './utils.js';
+import { worldPixelFromURL, summarizePointDetailed } from './utils.js';
 const form = document.getElementById("coord-form");
 
 setupCalculator(form, "URL解析エラー: ", () => {
   const url = document.getElementById("urlInput").value.trim();
 
-  const { lat, lng } = parseWplaceURL(url);
-  const pxInfo = llzToWorldPixel(lat, lng);
+  const pxInfo = worldPixelFromURL(url);
   const worldX = Math.floor(pxInfo.worldX);
   const worldY = Math.floor(pxInfo.worldY);
 

@@ -16,15 +16,19 @@ Node.js 24 で `npm ci`、`npm test`、`npm run build` の順に実行します�
 
 入力条件、言語、お気に入り、最近使った項目、作図・編集の下書きはブラウザ内に保存します。下書きは道路作図・テンプレート各1件で、次の作図・編集で上書きされます。
 
+作図条件は図形別に保持します。「入力をリセット」で全図形の条件を消去します。下書きはタブ間で共通です。別タブで更新された下書きは、復元して内容を確認するまで古いタブから削除できません。共有リンクを発行済みの場合は、編集するまで同じボタンで URL をコピーできます。
+
 計算条件の共有 URL は `#` 以降に地点 URL などの入力を含みます。「作図条件を共有」は `#road=v1.` 以降にマスの位置と作図条件を記録します。共有先では元の地点名やズームではなく、同じマスの中心を指す URL を復元します。位置は隠れません。従来の `#road=kind=…` 形式も読み込めます。
 
 初回のキャッシュ作成後は、オフラインでも計算、作図、手元のファイルの編集ができます。一覧・共有データの取得や投稿、MCP はオンライン専用です。認証・API の応答や共有 ID 付き URL はキャッシュしません。
 
-更新時は以前の静的ファイルの内容をビルド時の SHA-256 と照合し、一致するものだけ再利用します。`npm run build` 後に `node tests/offline-browser.mjs --traffic` を実行すると、Chrome と一時ローカルサーバーで初回・HTML 更新・アイコン更新の通信量を比較できます。
+更新時は以前の静的ファイルの内容をビルド時の SHA-256 と照合し、一致するものだけ再利用します。`npm run build` 後に `node tests/offline-browser.mjs --traffic` を実行すると、Chrome と一時ローカルサーバーで初回・HTML 更新・アイコン更新の通信量を比較し、更新待ちの新版でオフライン作図も確認できます。
 
 ## 座標の扱い
 
 世界座標は一辺 2,048,000 px。投影の小数部を残し、マスを求めるときだけ各軸を切り捨ててからタイル・チャンク内の座標に分解します。マスへのリンクは中心を指します。道路地図の原点や一般の緯度経度変換は丸めません。画像の配置範囲（bounds）はマス中心ではなく画像の外周です。
+
+経度 ±180° は同じ列として扱い、投影範囲外の緯度はエラーにします。「設置地点」は中心のマスで指定し、[本家のオーバーレイ](https://wplace.live/guides/overlays)の左上基準に変換します。合成・分割では北西端を世界座標の整数に四捨五入します。色だけを編集したときは元の位置を維持します。
 
 本家で [既存の URL](https://wplace.live/?lat=25.163980434496008&lng=61.171962559277304&zoom=15&select=1) と [同じマスの別地点](https://wplace.live/?lat=25.163940359951788&lng=61.17200683593751&zoom=15&select=1) がともに `(0, 7)` を示した例を `tests/calculators.test.js` に収録しています。参考：[Caelestis の座標変換](https://github.com/mia-cx/Caelestis/blob/HEAD/apps/docs/wplace/modding/Coordinates.md)。
 
@@ -39,7 +43,7 @@ npx wrangler pages dev dist --d1 DB=local-DB
 
 ローカルサーバーを起動したまま別の端末で `node tests/mcp-local.mjs` と `node tests/browser.mjs` を実行します。後者には Chrome が必要です。両方ともテスト用テンプレートを書き込むので、`TEST_ORIGIN` にはローカルの URL だけを指定してください（既定は `http://127.0.0.1:8788`）。開発用データを分けるには上記の両コマンドに同じ `--persist-to .wrangler/catalog-test` を付けます。
 
-追加の確認は `node --test tests/offline.test.mjs`、`node tests/i18n-browser.js`、ローカル Pages 起動後に `node tests/studio-browser.mjs` と `node tests/offline-browser.mjs` を実行します。`EDITOR_BROWSER=1`、`STORAGE_BROWSER=1` を環境変数に設定すると `npm test` に Chrome での編集・投稿管理テストも含まれます。
+追加の確認は `node --test tests/offline.test.mjs tests/catalog-navigation.test.mjs`、`node tests/i18n-browser.js`、ローカル Pages 起動後に `node tests/studio-browser.mjs`、`node tests/workflows-browser.mjs`、`node tests/offline-browser.mjs` を実行します。`EDITOR_BROWSER=1`、`STORAGE_BROWSER=1` を環境変数に設定すると `npm test` に Chrome での編集・投稿管理テストも含まれます。
 
 `0006_public_catalog.sql` は公開一覧の索引、`0007_moderation.sql` は投稿管理、通報、再送キー、回数制限などを追加します。**既存の 0007 環境は、先に新しい Functions をデプロイし、その後に 0008 を適用します。** 新規 DB は全件を先に適用できます。切り替え手順、任意の GitHub ログインと Turnstile の設定は [投稿管理の運用](MODERATION.md) を参照してください。
 
@@ -69,7 +73,9 @@ Pages の本番とプレビューには互換フラグ `nodejs_compat` を設定
 
 ## MCP
 
-`generate_road` の入出力項目は従来どおりです。プレビュー、ダウンロード、リソースのリンクには元の URL の代わりに世界座標のマスと作図条件を含めます。追加の名前やズームは保存しません。リンクから地点は復元できるため、位置を隠す用途には使えません。従来の JSON 形式のリンクも読み込めます。
+`generate_road` の `paintedPx` は縁や端部を含む非透明画素の総数です。`calculate_paint` の `requiredPx` は区間の見積もりであり、一致するとは限りません。どちらも現地で塗られた画素を差し引きません。道路幅1で縁幅を省略したときは縁なしで作図します。
+
+プレビュー、ダウンロード、リソースのリンクには元の URL の代わりに世界座標のマスと作図条件を含めます。追加の名前やズームは保存しません。リンクから地点は復元できるため、位置を隠す用途には使えません。従来の JSON 形式のリンクも読み込めます。作図して出力する .wplace の内部 ID は画像や設置位置などから決まり、同じ出力を再取得しても変わりません。
 
 `list_templates` の続きは応答の `nextCursor` を `cursor` に渡し、検索条件を変えずに取得します。`null` なら最終ページです。従来の `offset` も使えますが、カーソルと併用する必要はありません。REST の `GET /api/templates` は配列形式を維持し、次のページがあるときだけ `X-Next-Cursor` ヘッダーを返します。
 

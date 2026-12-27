@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { inflateSync } from "node:zlib";
-import { generateRoad } from "../road.js";
+import { generateRoad, generateRoadWithStats } from "../road.js";
 import { parseTemplate, LIMIT } from "../template.js";
 import {
   planPolylineWorld,
@@ -18,7 +18,7 @@ function decode({ dataUrl, width, height }) {
   const b = Buffer.from(dataUrl.split(",")[1], "base64");
   assert.equal(b.readUInt32BE(16), width);
   assert.equal(b.readUInt32BE(20), height);
-  assert.deepEqual([...b.subarray(24, 26)], [8, 3]);
+  assert.deepEqual([...b.subarray(24, 26)], [2, 3]);
   const chunks = new Map();
   for (let i = 8; i < b.length; ) {
     const len = b.readUInt32BE(i);
@@ -27,8 +27,20 @@ function decode({ dataUrl, width, height }) {
     i += len + 12;
   }
   assert.deepEqual([...chunks.get("tRNS")], [0]);
-  const rows = inflateSync(chunks.get("IDAT"));
-  assert.equal(rows.length, (width + 1) * height);
+  const packed = inflateSync(chunks.get("IDAT"));
+  const stride = 1 + Math.ceil(width / 4);
+  assert.equal(packed.length, stride * height);
+  const rows = Buffer.alloc((width + 1) * height);
+  for (let y = 0; y < height; y++) {
+    assert.equal(packed[y * stride], 0);
+    const start = y * (width + 1) + 1;
+    for (let x = 0; x < (stride - 1) * 4; x++) {
+      const byte = packed[y * stride + 1 + (x >> 2)];
+      const index = (byte >> (6 - 2 * (x % 4))) & 3;
+      if (x < width) rows[start + x] = index;
+      else assert.equal(index, 0, "nonzero row padding");
+    }
+  }
   return { rows, palette: chunks.get("PLTE").toString("hex") };
 }
 
@@ -84,6 +96,36 @@ test("native indexed PNG and exact UTF-8 limit", () => {
   assert.equal(parseTemplate(text).name, t.name);
   assert.throws(() => parseTemplate(text + " "));
 });
+test("width one defaults to no edge and still rejects an explicit oversized edge", () => {
+  const p = { kind: "line", start: center, end: at(4, 0), width: 1 };
+  checkPixels(p, 0, 0, ["#####"]);
+  assert.deepEqual(generateRoad(p).image, generateRoad({ ...p, edge: 0 }).image);
+  assert.throws(() => generateRoad({ ...p, edge: 1 }), /縁幅/);
+});
+
+test("road stats count final opaque pixels once and leave identity to the caller", () => {
+  for (const p of [
+    ...[4, 5, 6, 7].map(width => ({ kind: "line", start: center, end: at(0, 16), width })),
+    { kind: "line", start: center, end: at(0, 8), width: 1 },
+    { kind: "circle", center, radius: 25, spacing: 9, width: 4, edge: 2 },
+    { kind: "arc", center, radius: 15, startAngle: 45, endAngle: 195 },
+    { kind: "roundabout", center, radius: 20, arms: 5, rotation: 17 },
+    { kind: "clothoid", start: at(-50, 0), intersection: center, end: at(0, 50),
+      radius: 10, length: 5, name: "test road" },
+  ]) {
+    const { template, paintedPx } = generateRoadWithStats(p);
+    assert.equal(template.id, "");
+    assert.ok(!("paintedPx" in template));
+    const { rows } = decode(template.image);
+    assert.ok(paintedPx > 0);
+    assert.equal(paintedPx, rows.filter(Boolean).length);
+    const legacy = generateRoad(p);
+    assert.match(legacy.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notEqual(legacy.id, generateRoad(p).id);
+    assert.deepEqual({ ...legacy, id: "" }, template);
+  }
+});
+
 test("clothoid placement and impossible radius", () => {
   const p = {
     kind: "clothoid",
@@ -271,13 +313,13 @@ test("left clothoid preserves diagonal overlaps and road over edge priority", ()
     "........+##+.",
     "........+##+.",
     "........+##+.",
-    "........+###.",
-    "..........##.",
+    "........+##+.",
+    "........+###+",
     ".........+##+",
     "........+###+",
     "........+##+.",
-    "......++###..",
-    "...+++####+..",
+    "......++###+.",
+    "...+++####...",
     "..+######+...",
     "..#####++....",
     "..##+++......",

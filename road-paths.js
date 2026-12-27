@@ -15,6 +15,19 @@ function routePoints(p) {
   });
 }
 
+// Snap the separation once, not each half independently: +3.49 and -3.49
+// must not turn a seven-pixel spacing into six. At a shared column (row)
+// the separation is the normal projection divided by |c| (|s|).
+function normalOffset({ c, s }, d) {
+  const spacing = 2 * Math.abs(d);
+  let dx = Math.round(-spacing * s), dy = Math.round(spacing * c);
+  if (dy * c - dx * s < spacing * Math.max(Math.abs(c), Math.abs(s))) {
+    if (Math.abs(c) >= Math.abs(s)) dy += Math.sign(c);
+    else dx -= Math.sign(s);
+  }
+  return { x: Math.sign(d) * dx / 2, y: Math.sign(d) * dy / 2 };
+}
+
 export function route(p, offset, begin) {
   const points = routePoints(p);
   const strict = p.kind === "clothoid";
@@ -48,7 +61,7 @@ export function route(p, offset, begin) {
     if (angle < 1e-9 && !strict) continue;
     const tan = Math.tan(angle / 2);
     if (!radius) {
-      bends[i] = { turn, setback: offset * tan };
+      bends[i] = { turn, setback: Math.sign(turn) * offset * tan };
       continue;
     }
     // Limit integration work by the available tangents, even for a huge requested radius.
@@ -62,7 +75,9 @@ export function route(p, offset, begin) {
   // Neighbouring bends share a straight. Scale each bend on BOTH sides so
   // its tangents still match, including when the straight vanishes entirely.
   const fit = segments.map(({ len }, i) => {
-    const used = bends[i].setback + bends[i + 1].setback;
+    // Sharp miters shorten one offset and extend the other. Opposite
+    // turns cancel on the shared segment; check the shorter of the pair.
+    const used = Math.abs(bends[i].setback + bends[i + 1].setback);
     if (used <= len) return 1;
     if (strict) throw Error("半径か緩和区間長を小さくしてください");
     if (!radius) throw Error("並行道路の間隔を小さくしてください");
@@ -70,8 +85,13 @@ export function route(p, offset, begin) {
   });
 
   for (const d of offset ? [-offset, offset] : [0]) {
-    const draw = begin();
+    const draw = begin(d);
     function shifted(p, dir, along = 0) {
+      if (d && !along) {
+        const delta = normalOffset(dir, d);
+        draw(p.x + delta.x, p.y + delta.y);
+        return;
+      }
       draw(p.x + along * dir.c - d * dir.s, p.y + along * dir.s + d * dir.c);
     }
     shifted(points[0], segments[0]);
@@ -79,7 +99,7 @@ export function route(p, offset, begin) {
       const vertex = points[i], a = segments[i - 1];
       const { turn, r, curve, setback } = bends[i];
       if (!r) {
-        shifted(vertex, a, turn ? -d * Math.tan(turn / 2) : 0);
+        shifted(vertex, a, -Math.sign(d) * setback);
         continue;
       }
       const scale = Math.min(fit[i - 1], fit[i]);

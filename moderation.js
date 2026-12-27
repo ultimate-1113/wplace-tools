@@ -98,16 +98,25 @@ export function mountModeration(container, id, opened) {
   panel.hidden = true;
   container.replaceChildren(panel);
 
+  let selected = !container.dataset.templateLocal;
+  document.addEventListener("template-local", () => {
+    selected = false;
+    current.replaceChildren();
+    status.textContent = "";
+    panel.hidden = !account.childElementCount;
+  }, { once: true });
+
   function button(label, run) {
     const node = element("button", label);
     node.type = "button";
     node.onclick = async () => {
+      if (!panel.contains(node)) return;
       node.disabled = true;
       status.textContent = "";
       try {
         await run();
       } catch (error) {
-        status.textContent = error.message;
+        if (panel.contains(node)) status.textContent = error.message;
       } finally {
         node.disabled = false;
       }
@@ -120,6 +129,7 @@ export function mountModeration(container, id, opened) {
     const { user } = config;
     async function post(action, target, reason) {
       const headers = action === "report" ? await headersFor(config, "report") : csrf(user);
+      if (action === "report" && !selected) return;
       await api("moderation", {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ action, id: target, reason }),
@@ -131,6 +141,11 @@ export function mountModeration(container, id, opened) {
         const control = button(label, async () => {
           if (!confirm(target + "\n" + prompt)) return;
           await post(action, target);
+          if (row === current && !selected) {
+            // A late success must not reload away the newly opened local work.
+            document.dispatchEvent(new Event("template-moderated"));
+            return;
+          }
           if (target === id && action !== "dismiss") location.replace("/junctionTemplates");
           else location.reload();
         });
@@ -185,11 +200,13 @@ export function mountModeration(container, id, opened) {
       }), element("small", "ログイン後に新規作成した投稿を管理できます。"));
     }
     panel.hidden = !account.childElementCount;
-    if (!/^[A-Za-z0-9_-]{16}$/.test(id)) return;
+    if (!selected || !/^[A-Za-z0-9_-]{16}$/.test(id)) return;
     // Only anonymous viewers can infer all their controls from a successful read.
     // Actual reports and mutations always check current permissions server-side.
     const official = user ? undefined : (await opened)?.official;
+    if (!selected) return;
     const access = typeof official === "boolean" ? { report: !official } : await api("moderation?id=" + id);
+    if (!selected) return;
     if (access.manage) controls(current, id, access.hidden, false);
     if (access.report) {
       const reason = element("select");
@@ -199,6 +216,7 @@ export function mountModeration(container, id, opened) {
       const send = button("この投稿を通報", async () => {
         if (!confirm(id + "\nこの投稿を通報しますか？")) return;
         await post("report", id, reason.value);
+        if (!selected) return;
         reason.remove();
         send.remove();
         status.textContent = "通報を受け付けました";
@@ -209,6 +227,7 @@ export function mountModeration(container, id, opened) {
   }
 
   return init().catch(() => {
+    if (!selected) return;
     status.textContent = "一覧を取得できません";
     panel.hidden = false;
   });

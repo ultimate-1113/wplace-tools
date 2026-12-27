@@ -87,7 +87,8 @@
                 id="length"
                 name="length"
                 type="number"
-                min="1"
+                step="any"
+                min="0.5"
                 value="20"
                 disabled
                 required
@@ -99,6 +100,7 @@
                 ><input
                   id="startAngle"
                   name="startAngle"
+                  step="any"
                   type="number"
                   min="0"
                   max="360"
@@ -111,6 +113,7 @@
                 ><input
                   id="endAngle"
                   name="endAngle"
+                  step="any"
                   type="number"
                   min="0"
                   max="360"
@@ -124,6 +127,7 @@
               ><input
                 id="radius"
                 name="radius"
+                step="any"
                 type="number"
                 min="1"
                 value="50"
@@ -137,11 +141,11 @@
             <fieldset id="junctionFields" hidden disabled>
               <div class="field">
                 <label for="armLength">接続道路長(px)</label>
-                <input id="armLength" name="armLength" type="number" min="1" max="32000" value="50" required />
+                <input id="armLength" name="armLength" type="number" step="any" min="1" max="32000" value="50" required />
               </div>
               <div class="field">
                 <label for="rotation">回転角(度)</label>
-                <input id="rotation" name="rotation" type="number" min="0" max="360" value="0" required />
+                <input id="rotation" name="rotation" type="number" step="any" min="0" max="360" value="0" required />
               </div>
               <p class="muted">半径は環道・ループの中心線まで。接続道路は外側に延び、回転は時計回りです。</p>
             </fieldset>
@@ -203,6 +207,7 @@
             <section id="output" class="card" hidden>
               <h2>プレビュー</h2>
               <img id="preview" class="preview" alt="テンプレート" />
+              <p><label for="painted">作図結果のペイント量</label> <output id="painted" hidden></output></p>
               <div class="actions">
                 <a id="download" download="template.wplace"
                   >.wplace をダウンロード</a

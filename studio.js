@@ -7,20 +7,29 @@ summary.textContent = "編集・集計";
 const body = document.createElement("div");
 panel.append(summary, body);
 output.append(panel);
-let current, dispose, generation = 0;
+let current, editor, generation = 0;
 
 export function resetEditor() {
   generation++;
-  dispose?.();
-  current = dispose = undefined;
+  editor?.();
+  current = editor = undefined;
+  panel.inert = false;
   panel.open = false;
   panel.hidden = true;
   body.replaceChildren();
 }
 
-export function attachEditor(template, apply) {
-  current = { template, apply };
+export function attachEditor(template, apply, setBusy) {
+  current = { template, apply, setBusy };
   panel.hidden = false;
+}
+
+export function positionEditor(template) {
+  return editor?.move(template);
+}
+
+export function pauseEditor(paused) {
+  panel.inert = paused;
 }
 
 panel.ontoggle = async () => {
@@ -29,7 +38,7 @@ panel.ontoggle = async () => {
     summary.scrollIntoView({ block: "nearest" });
     return;
   }
-  if (dispose) {
+  if (editor) {
     output.scrollIntoView({ block: "start" });
     return;
   }
@@ -40,9 +49,7 @@ panel.ontoggle = async () => {
   try {
     const { mountEditor } = await import("./editor.js");
     if (generation !== token) return;
-    dispose = mountEditor(body, current.template, next => {
-      if (generation === token) current.apply(next);
-    });
+    editor = mountEditor(body, current.template, current.apply, current.setBusy);
     if (panel.open) output.scrollIntoView({ block: "start" });
   } catch (err) {
     if (generation === token) body.textContent = err.message;
@@ -63,10 +70,29 @@ const status = document.createElement("span");
 status.setAttribute("role", "status");
 drafts.append(status, restore, remove);
 document.querySelector(".app-main .container").before(drafts);
-try { drafts.hidden = !localStorage.getItem(key); } catch { /* Local storage is optional. */ }
+let knownDraft;
+try {
+  knownDraft = localStorage.getItem(key);
+  drafts.hidden = !knownDraft;
+} catch { /* Local storage is optional. */ }
+function changedElsewhere(text) {
+  drafts.hidden = false;
+  remove.disabled = true;
+  status.textContent = text ? "別のタブで下書きが更新されました" : "別のタブで下書きが削除されました";
+}
+window.addEventListener("storage", event => {
+  if (event.key !== key && event.key !== null) return;
+  try {
+    const text = localStorage.getItem(key);
+    if (text !== knownDraft) changedElsewhere(text);
+  } catch { /* Storage may have become unavailable. */ }
+});
 remove.onclick = () => {
   try {
+    const text = localStorage.getItem(key);
+    if (text !== knownDraft) return changedElsewhere(text);
     localStorage.removeItem(key);
+    knownDraft = null;
     drafts.hidden = true;
   } catch { status.textContent = "下書きを削除できません"; }
 };
@@ -75,6 +101,8 @@ export function saveDraft(text) {
   drafts.hidden = false;
   try {
     localStorage.setItem(key, text);
+    knownDraft = text;
+    remove.disabled = false;
     status.textContent = "この端末に自動保存しました";
   } catch { status.textContent = "下書きを保存できません"; }
 }
@@ -84,6 +112,9 @@ export function onRestore(callback) {
     try {
       const text = localStorage.getItem(key);
       if (!text) throw Error("下書きが見つかりません");
+      knownDraft = text;
+      remove.disabled = false;
+      status.textContent = "";
       await callback(text);
       output.scrollIntoView({ block: "nearest" });
     } catch (err) { status.textContent = err.message; }

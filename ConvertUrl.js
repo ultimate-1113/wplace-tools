@@ -6,7 +6,8 @@ const form = document.getElementById('convert-form');
 setupCalculator(form, "変換エラー: ", () => {
   const mode = document.getElementById('modeSelect').value;
   const urlStr = document.getElementById('urlInput').value.trim();
-  const zoomVal = parseFloat(document.getElementById('zoomInput').value) || 20;
+  const zoom = document.getElementById('zoomInput').valueAsNumber;
+  const zoomVal = Number.isFinite(zoom) ? zoom : 20;
 
   const { lat, lng } = parseWplaceURL(urlStr);
   document.getElementById('inputCoord').textContent = `lat=${lat}\nlng=${lng}`;

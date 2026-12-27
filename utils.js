@@ -7,14 +7,18 @@ const MOD_CHUNK = 4000;   // チャンク（mod4000）
 const MOD_TILE  = 1000;   // タイル（mod1000）
 const ZOOM_BASE = 9;      // 内部座標系固定ズーム（wplace仕様）
 const SCALE     = MOD_CHUNK * Math.pow(2, ZOOM_BASE); // = 4000 * 2^9 = 2048000
+// template.js と同じく、外周を小数8桁に丸めた座標も受け付ける。
+const MAX_LAT = /* @__PURE__ */ Number(worldToLatLng(0, 0).lat.toFixed(8));
 
 const MAP_CHUNK = 13;                 // 道路地図の1チャンク単位
 const MAP_SCALE = MAP_CHUNK * (2 ** ZOOM_BASE); // = 6656 map幅を world(px) に換算
-const ORIGIN = llzToWorldPixel(25.170344214459675, 137.55629849677734); // 左上原点
+const ORIGIN = /* @__PURE__ */ llzToWorldPixel(25.170344214459675, 137.55629849677734); // 左上原点
 const MAP_TOP_LEFT = { lat: 25.1662077952603, lng: 137.17010709052732 };
 const MAP_BOTTOM_RIGHT = { lat: 24.34669656479751, lng: 138.43133755927732 };
-const WEST_INDIA_X = llzToWorldPixel(0, 61.171962559277304).worldX; //https://wplace.live/?lat=25.163980434496008&lng=61.171962559277304&zoom=15
-const EAST_INDIA_X = llzToWorldPixel(0, 89.29696255927732).worldX; //https://wplace.live/?lat=21.81883150101222&lng=89.29696255927732&zoom=15
+const MAP_FIRST = /* @__PURE__ */ llzToWorldPixel(MAP_TOP_LEFT.lat, MAP_TOP_LEFT.lng);
+const MAP_LAST = /* @__PURE__ */ llzToWorldPixel(MAP_BOTTOM_RIGHT.lat, MAP_BOTTOM_RIGHT.lng);
+const WEST_INDIA_X = /* @__PURE__ */ llzToWorldPixel(0, 61.171962559277304).worldX; //https://wplace.live/?lat=25.163980434496008&lng=61.171962559277304&zoom=15
+const EAST_INDIA_X = /* @__PURE__ */ llzToWorldPixel(0, 89.29696255927732).worldX; //https://wplace.live/?lat=21.81883150101222&lng=89.29696255927732&zoom=15
 // ===== URL → lat/lng 抽出 =====
 function parseWplaceURL(urlStr) {
   let url;
@@ -32,31 +36,42 @@ function parseWplaceURL(urlStr) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
     throw new Error('URLに lat / lng が見つかりません');
   }
-  if (Math.abs(lat) >= 90 || Math.abs(lng) > 180 || Math.abs(Math.sin(lat * Math.PI / 180)) === 1) {
+  checkLatLng(lat, lng);
+  return { lat, lng };
+}
+
+function checkLatLng(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > MAX_LAT || Math.abs(lng) > 180) {
     throw new Error('緯度・経度を含む wplace URL を入力してください');
   }
-  return { lat, lng };
+}
+
+// 画像外周だけは右端・下端の SCALE も含む。マスは常に [0, SCALE)。
+function checkWorld(x, y, allowEdge = false) {
+  const valid = v => Number.isFinite(v) && v >= 0 && (allowEdge ? v <= SCALE : v < SCALE);
+  if (!valid(x)) throw new Error("経度の範囲を確認してください");
+  if (!valid(y)) throw new Error("緯度の範囲を確認してください");
 }
 
 // ===== world(px) → 緯度経度 =====
 function worldToLatLng(worldX, worldY) {
-  let lng = (worldX / SCALE) * 360 - 180;
+  checkWorld(worldX, worldY, true);
+  const lng = (worldX / SCALE) * 360 - 180;
   const n = Math.PI - 2 * Math.PI * (worldY / SCALE);
   const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
-
-  // 経度の範囲を -180〜180 に正規化
-  if (lng > 180) lng -= 360;
-  else if (lng < -180) lng += 360;
 
   return { lat, lng };
 }
 
 // ===== 緯度経度 → world(px) + チャンク/タイル座標 =====
 function llzToWorldPixel(lat, lng) {
+  checkLatLng(lat, lng);
+  // ±180° は同じ子午線。投影誤差で南北端や東端直前が隣のタイルに出ないようにする。
+  const inside = v => v >= SCALE ? SCALE - SCALE * Number.EPSILON : Math.max(0, v);
   const sinLat = Math.sin((lat * Math.PI) / 180);
-  const worldX = ((lng + 180) / 360) * SCALE;
-  const worldY =
-    (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * SCALE;
+  const worldX = lng === 180 ? 0 : inside(((lng + 180) / 360) * SCALE);
+  const worldY = inside(
+    (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * SCALE);
 
   const chunk = toLocal(worldX, worldY, MOD_CHUNK);
   const tile  = toLocal(worldX, worldY, MOD_TILE);
@@ -80,6 +95,11 @@ function llzToWorldPixel(lat, lng) {
   };
 }
 
+export function worldPixelFromURL(url) {
+  const { lat, lng } = parseWplaceURL(url);
+  return llzToWorldPixel(lat, lng);
+}
+
 // ===== world(px) → mod座標（チャンクやタイル） =====
 function toLocal(px, py, modSize) {
   // 小数のまま剰余に modSize を足すと、境界直前で次のマスに丸まる。
@@ -97,6 +117,7 @@ function toWplaceURL(worldX, worldY, zoom = 18) {
 
 // マスへのリンクだけ中心を使い、境界の逆投影誤差で隣のマスに飛ぶのを避ける。
 export function toPixelCenterURL(worldX, worldY, zoom = 18) {
+  checkWorld(worldX, worldY);
   return toWplaceURL(Math.floor(worldX) + 0.5, Math.floor(worldY) + 0.5, zoom);
 }
 
@@ -120,6 +141,8 @@ function chooseSlopes(m, set = SLOPE_SET) {
 
 function planPolylineWorld(start, end, slopeSet = SLOPE_SET, opts = {}) {
   const { order = 'auto', roundToInt = true } = opts;
+  checkWorld(start.x, start.y);
+  checkWorld(end.x, end.y);
 
   const x0 = roundToInt ? Math.floor(start.x) : start.x;
   const y0 = roundToInt ? Math.floor(start.y) : start.y;
@@ -164,6 +187,8 @@ function planPolylineWorld(start, end, slopeSet = SLOPE_SET, opts = {}) {
     ? { x: x0 + sx * Nb, y: y0 + sy * riseB }
     : { x: x0 + sx * Na, y: y0 + sy * riseA };
   const plannedEnd = { x: x1, y: y0 + sy * (riseA + riseB) };
+  checkWorld(bend.x, bend.y);
+  checkWorld(plannedEnd.x, plannedEnd.y);
   const local = p => toLocal(p.x, p.y, MOD_CHUNK);
   const bendLocal = local(bend);
 
@@ -256,71 +281,49 @@ function buildDebugText(plan2) {
 
 // ===== 道路地図URL → wplace世界URL =====
 function roadUrlToWplaceUrl(roadUrl, outZoom = 15) {
-  // --- 入力検証 ---
-  const { lat, lng } = parseWplaceURL(roadUrl);
-  if (!isWithinRoadMapBounds(roadUrl)) {
+  const { worldX, worldY } = worldPixelFromURL(roadUrl);
+  if (!isRoadCell(worldX, worldY)) {
     throw new Error("入力URLは道路地図範囲外です。");
   }
 
-  // --- 道路地図の世界座標を取得 ---
-  const { worldX: mapWorldX, worldY: mapWorldY } = llzToWorldPixel(lat, lng);
-
-  // --- 日付変更線の左側（西側）なら +MAP_SCALE シフト ---
-  let shiftedX = mapWorldX;
-  if (mapWorldX < ORIGIN.worldX) shiftedX += MAP_SCALE;
-
-  // --- ピクセル中心補正付きスケーリング（正方） ---
-  const ratio = SCALE / MAP_SCALE;          // ≈307.6923076923
-  const dx = (shiftedX - ORIGIN.worldX + 0.5) * ratio;
-  const dy = (mapWorldY - ORIGIN.worldY + 0.5) * ratio;
-
-  // --- world座標に変換（原点は web メルカトルの左上） ---
-  const worldX_out = dx;
-  const worldY_out = dy;
-
-  // --- 緯度経度へ変換 ---
-  const { lat: outLat, lng: outLng } = worldToLatLng(worldX_out, worldY_out);
-
-  // --- URLとして返す ---
-  return `https://wplace.live/?lat=${outLat}&lng=${outLng}&zoom=${outZoom}`;
+  // 原点の小数部を残す。中心補正で隣のマスに出ないよう、現地の半画素分を確保する。
+  const ratio = SCALE / MAP_SCALE;
+  const margin = 0.5 / ratio;
+  function offset(value, origin) {
+    const cell = Math.floor(value) - Math.floor(origin);
+    return Math.max(cell + margin, Math.min(value - origin + 0.5, cell + 1 - margin));
+  }
+  const dx = offset(worldX, ORIGIN.worldX);
+  const dy = offset(worldY, ORIGIN.worldY);
+  return toWplaceURL((dx < 0 ? dx + MAP_SCALE : dx) * ratio, dy * ratio, outZoom);
 }
 
-// ===== 入力が道路地図範囲内か確認 =====
+// 隅の URL は境界線ではなくマスを指す。緯度への逆投影誤差に依存しない。
+function isRoadCell(worldX, worldY) {
+  const x = Math.floor(worldX), y = Math.floor(worldY);
+  return x >= Math.floor(MAP_FIRST.worldX) && x <= Math.floor(MAP_LAST.worldX) &&
+         y >= Math.floor(MAP_FIRST.worldY) && y <= Math.floor(MAP_LAST.worldY);
+}
+
 function isWithinRoadMapBounds(urlStr) {
-  const { lat, lng } = parseWplaceURL(urlStr);
-  const withinLat = lat <= MAP_TOP_LEFT.lat && lat >= MAP_BOTTOM_RIGHT.lat;
-  const withinLng = lng >= MAP_TOP_LEFT.lng && lng <= MAP_BOTTOM_RIGHT.lng;
-  return withinLat && withinLng;
+  const { worldX, worldY } = worldPixelFromURL(urlStr);
+  return isRoadCell(worldX, worldY);
 }
 
 // ===== wplace世界URL → 道路地図URL（逆変換） =====
 function wplaceUrlToRoadUrls(urlStr, outZoom = 15) {
-  const { lat, lng } = parseWplaceURL(urlStr);
-  const { worldX: W, worldY: Z } = llzToWorldPixel(lat, lng);
+  const { worldX: W, worldY: Z } = worldPixelFromURL(urlStr);
 
   // wplace → map 相似縮小
   const bx = Math.floor(W * MAP_SCALE / SCALE);
   const by = Math.floor(Z * MAP_SCALE / SCALE);
 
-  // インド区間の分岐ロジック
-  const candidates =
-    (W < WEST_INDIA_X)  ? [bx] :
-    (W < EAST_INDIA_X)  ? [bx, bx - MAP_SCALE] :
-                          [bx - MAP_SCALE];
-
+  // インドの重複区間は右・左の順で、順変換もできる列だけを返す。
   const results = [];
-
-  for (const cx of candidates) {
-    // 地図上の world(px)
+  for (const cx of [bx, bx - MAP_SCALE]) {
     const rWorldX = ORIGIN.worldX + cx;
     const rWorldY = ORIGIN.worldY + by;
-
-    const { lat: rLat, lng: rLng } = worldToLatLng(rWorldX, rWorldY);
-
-    // 地図に存在する緯度であることを確認
-    if (rLat > MAP_TOP_LEFT.lat || rLat < MAP_BOTTOM_RIGHT.lat) continue;
-
-    results.push(`https://wplace.live/?lat=${rLat}&lng=${rLng}&zoom=${outZoom}`);
+    if (isRoadCell(rWorldX, rWorldY)) results.push(toWplaceURL(rWorldX, rWorldY, outZoom));
   }
 
   if (!results.length) {
@@ -334,6 +337,7 @@ function wplaceUrlToRoadUrls(urlStr, outZoom = 15) {
  * map座標（標準表示）3桁固定
  * ----------------------------------------------------- */
 function summarizeMap(pxInfo) {
+  checkWorld(pxInfo.worldX, pxInfo.worldY);
   const c4 = toLocal(pxInfo.worldX, pxInfo.worldY, MOD_CHUNK);
   const mapX = (c4.x * MAP_CHUNK / MOD_CHUNK).toFixed(3);
   const mapY = (c4.y * MAP_CHUNK / MOD_CHUNK).toFixed(3);
@@ -356,130 +360,13 @@ function summarizePointDetailed(label, pxInfo) {
   ].join("\n");
 }
 
-/* =====================================================
- * Finish date calculator (two points)
- * 追加：日付1/残り1 + 日付2/残り2 → 完成予定日/速度/人数換算
- * カレンダー入力(datetime-local)対応 + どちらが古くても自動並び替え
- * ===================================================== */
-
-function pad2(n) {
-  return String(n).padStart(2, "0");
-}
-
-/** yyyy/mm/dd hh:mm 形式で出力 */
-function formatDateTimeYMDHM(d) {
-  const Y = d.getFullYear();
-  const M = pad2(d.getMonth() + 1);
-  const D = pad2(d.getDate());
-  const H = pad2(d.getHours());
-  const Mi = pad2(d.getMinutes());
-  return `${Y}/${M}/${D} ${H}:${Mi}`;
-}
-
-/**
- * datetime-local の value ("YYYY-MM-DDTHH:MM") を Date にする（ローカル時刻）
- * 例: "2026-02-10T23:15"
- */
-function parseDateTimeLocalInput(value) {
-  const s = String(value).trim();
-  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/);
-  if (!m) {
-    throw new Error("日付が未入力、または形式が不正です");
-  }
-  const Y = Number(m[1]);
-  const Mo = Number(m[2]);
-  const D = Number(m[3]);
-  const H = Number(m[4]);
-  const Mi = Number(m[5]);
-
-  const dt = new Date(Y, Mo - 1, D, H, Mi, 0, 0);
-
-  // 2/31などを弾く
-  if (dt.getFullYear() !== Y || (dt.getMonth() + 1) !== Mo || dt.getDate() !== D) {
-    throw new Error("存在しない日付です");
-  }
-  return dt;
-}
-
-/** 分差（t2 - t1）を分で返す（小数） */
-function diffMinutes(t1, t2) {
-  return (t2.getTime() - t1.getTime()) / 60000;
-}
-
-/**
- * 2点観測から完成予定日等を推定（入力順はどちらが古くてもOK）
- *
- * @param {string} dt1Val - datetime-local value
- * @param {number} rem1 - 残りペイント数1（>=0）
- * @param {string} dt2Val - datetime-local value
- * @param {number} rem2 - 残りペイント数2（>=0）
- */
-function calcFinishFromTwoPoints(dt1Val, rem1, dt2Val, rem2) {
-  if (!Number.isFinite(rem1) || rem1 < 0) throw new Error("残りペイント数1が不正です");
-  if (!Number.isFinite(rem2) || rem2 < 0) throw new Error("残りペイント数2が不正です");
-
-  const tA = dt1Val instanceof Date ? dt1Val : parseDateTimeLocalInput(dt1Val);
-  const tB = dt2Val instanceof Date ? dt2Val : parseDateTimeLocalInput(dt2Val);
-
-  // 入力順に依存しないように、時刻が古い方を t1、新しい方を t2 に揃える
-  // 残りも対応して入れ替える（＝同じ観測点のペアとして扱う）
-  let t1 = tA, t2 = tB;
-  let r1 = rem1, r2 = rem2;
-
-  if (tB.getTime() < tA.getTime()) {
-    t1 = tB; t2 = tA;
-    r1 = rem2; r2 = rem1;
-  }
-
-  const minutes = diffMinutes(t1, t2);
-  if (!Number.isFinite(minutes) || minutes <= 0) {
-    throw new Error("2つの日付が同一です（差が0分）");
-  }
-
-  // 「残り」は通常、時間が進むほど減る想定。減った分が正。
-  const deltaRemaining = r1 - r2;
-  if (deltaRemaining < 0) {
-    throw new Error("残りが増えています（後の観測の残りが多い）。入力を確認してください");
-  }
-  if (deltaRemaining === 0) {
-    throw new Error("進捗が0です（残りが変わっていません）");
-  }
-
-  const ratePerMin = deltaRemaining / minutes; // paint/min
-
-  // 完成時刻: t2 時点の残り r2 を、推定速度で消化
-  const minutesToFinish = r2 / ratePerMin;
-  const finishDate = new Date(t2.getTime() + minutesToFinish * 60000);
-
-  // 人数換算（1人 100/42 paint/min）
-  const onePersonRate = 100 / 42;
-  const people = ratePerMin / onePersonRate;
-
-  return {
-    t1, t2,
-    rem1: r1, rem2: r2,
-    minutes,
-    deltaRemaining,
-    ratePerMin,
-    onePersonRate,
-    people,
-    finishDate
-  };
-}
-
-
-function readIntLike(str) {
-  // "350,000" や "350000" を許容
-  const v = String(str).replace(/,/g, "").trim();
-  if (!/^\d+$/.test(v)) return NaN;
-  return Number(v);
-}
-
 export function pixelDistance(a, b) {
   return Math.abs(Math.floor(b) - Math.floor(a));
 }
 
 function paintAmount(p1, p2, width, overlap, wrap) {
+  checkWorld(p1.worldX, p1.worldY);
+  checkWorld(p2.worldX, p2.worldY);
   const raw = pixelDistance(p1.worldX, p2.worldX);
   if (raw > SCALE / 2 && typeof wrap !== 'boolean') throw new Error('日付変更線を跨ぐか指定してください');
   const dx = raw > SCALE / 2 && wrap ? SCALE - raw : raw;
@@ -488,4 +375,4 @@ function paintAmount(p1, p2, width, overlap, wrap) {
   return { dx, dy, requiredPx };
 }
 
-export { MOD_CHUNK, MOD_TILE, ZOOM_BASE, SCALE, MAP_CHUNK, MAP_SCALE, ORIGIN, MAP_TOP_LEFT, MAP_BOTTOM_RIGHT, WEST_INDIA_X, EAST_INDIA_X, parseWplaceURL, worldToLatLng, llzToWorldPixel, toLocal, toWplaceURL, SLOPE_SET, chooseSlopes, planPolylineWorld, slopeToFraction, formatSlopeSigned, buildDebugText, roadUrlToWplaceUrl, isWithinRoadMapBounds, wplaceUrlToRoadUrls, summarizeMap, summarizePointDetailed, pad2, formatDateTimeYMDHM, parseDateTimeLocalInput, diffMinutes, calcFinishFromTwoPoints, readIntLike, paintAmount };
+export { MOD_CHUNK, MOD_TILE, ZOOM_BASE, SCALE, MAP_CHUNK, MAP_SCALE, ORIGIN, MAP_TOP_LEFT, MAP_BOTTOM_RIGHT, WEST_INDIA_X, EAST_INDIA_X, parseWplaceURL, worldToLatLng, llzToWorldPixel, toLocal, toWplaceURL, SLOPE_SET, chooseSlopes, planPolylineWorld, slopeToFraction, formatSlopeSigned, buildDebugText, roadUrlToWplaceUrl, isWithinRoadMapBounds, wplaceUrlToRoadUrls, summarizeMap, summarizePointDetailed, paintAmount };

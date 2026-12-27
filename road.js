@@ -20,7 +20,7 @@ function transition(params, r, include) {
     Math.cos(outgoing - incoming),
   );
   const L = number(params.length, 0.5, MAX_LENGTH, "緩和区間長");
-  const { local, x, y, steps, setback } = spiral(turn, r, L);
+  const { local, x, y, steps, setback, headingAt, total } = spiral(turn, r, L);
   if (
     setback >
     Math.min(Math.hypot(p.x - a.x, p.y - a.y), Math.hypot(b.x - p.x, b.y - p.y))
@@ -35,33 +35,38 @@ function transition(params, r, include) {
   };
   const entrySteps = lineSteps(a, start),
     exitSteps = lineSteps(end, b);
-  // Store only distinct consecutive pixels, not a second floating-point path.
-  const cells = new Int32Array(2 * (entrySteps + steps + exitSteps + 2));
+  // A rounded staircase can reverse the apparent major axis for one row.
+  // Keep the tangent's axis alongside each distinct pixel.
+  const cells = new Int32Array(3 * (entrySteps + steps + exitSteps + 2));
   let used = 0;
-  function add(px, py) {
+  function add(px, py, vertical) {
     const x = Math.round(px),
       y = Math.round(py);
-    if (used && cells[used - 2] === x && cells[used - 1] === y) return;
+    if (used && cells[used - 3] === x && cells[used - 2] === y) return;
     cells[used++] = x;
     cells[used++] = y;
+    cells[used++] = vertical;
     include(x, y);
   }
-  function line(from, to, count) {
+  function line(from, to, count, vertical) {
+    add(from.x, from.y, vertical);
     for (let i = 1; i <= count; i++)
       add(
         from.x + ((to.x - from.x) * i) / count,
         from.y + ((to.y - from.y) * i) / count,
+        vertical,
       );
   }
-  add(a.x, a.y);
-  line(a, start, entrySteps);
-  for (let i = 0; i < local.length; i += 2)
+  line(a, start, entrySteps, Math.abs(p.y - a.y) > Math.abs(p.x - a.x));
+  for (let i = 0; i < steps; i++) {
+    const heading = incoming + Math.sign(turn) * headingAt((i * total) / steps);
     add(
-      start.x + local[i] * c - local[i + 1] * s,
-      start.y + local[i] * s + local[i + 1] * c,
+      start.x + local[2 * i] * c - local[2 * i + 1] * s,
+      start.y + local[2 * i] * s + local[2 * i + 1] * c,
+      Math.abs(Math.sin(heading)) > Math.SQRT1_2,
     );
-  add(end.x, end.y);
-  line(end, b, exitSteps);
+  }
+  line(end, b, exitSteps, Math.abs(b.y - p.y) > Math.abs(b.x - p.x));
   return cells.subarray(0, used);
 }
 function circularPath(p, r, include) {
@@ -117,7 +122,23 @@ function png(rows, w, h, colors) {
     view = new DataView(header.buffer);
   view.setUint32(0, w);
   view.setUint32(4, h);
-  header.set([8, 3], 8);
+  header.set([2, 3], 8);
+  // Pack the finished raster in place. Each output byte follows the read
+  // of its last source pixel, even for images only one pixel wide.
+  let used = 0, paintedPx = 0;
+  for (let y = 0; y < h; y++) {
+    rows[used++] = 0;
+    const start = y * (w + 1) + 1;
+    for (let x = 0; x < w; x += 4) {
+      let byte = 0;
+      for (let i = 0; i < 4 && x + i < w; i++) {
+        const index = rows[start + x + i];
+        if (index) paintedPx++;
+        byte |= index << (6 - 2 * i);
+      }
+      rows[used++] = byte;
+    }
+  }
   const rgb = colors.flatMap((hex) =>
     [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)),
   );
@@ -126,18 +147,26 @@ function png(rows, w, h, colors) {
     chunk("IHDR", header),
     chunk("PLTE", Uint8Array.from([0, 0, 0, ...rgb])),
     chunk("tRNS", Uint8Array.of(0)),
-    chunk("IDAT", zlibSync(rows)),
+    chunk("IDAT", zlibSync(rows.subarray(0, used))),
     chunk("IEND", new Uint8Array()),
   ];
   let binary = "";
   for (const part of parts)
     for (let i = 0; i < part.length; i += 8192)
       binary += String.fromCharCode(...part.subarray(i, i + 8192));
-  return "data:image/png;base64," + btoa(binary);
+  return { dataUrl: "data:image/png;base64," + btoa(binary), paintedPx };
 }
 export function generateRoad(p) {
+  const { template } = generateRoadWithStats(p);
+  template.id = crypto.randomUUID();
+  return template;
+}
+
+// The caller assigns template.id before exporting. paintedPx counts the
+// final non-transparent pixels, including borders, not drawing operations.
+export function generateRoadWithStats(p) {
   const width = number(p.width ?? 5, 1, 128, "道路幅"),
-    edge = number(p.edge ?? 1, 0, Math.floor(width / 2), "縁幅");
+    edge = number(p.edge ?? (width === 1 ? 0 : 1), 0, Math.floor(width / 2), "縁幅");
   const overlap = p.overlap ?? 1;
   if (
     !Number.isInteger(width) ||
@@ -266,16 +295,13 @@ export function generateRoad(p) {
     }
   }
   function clothoidStroke(inset, index) {
-    for (let i = 0; i < cells.length; i += 2) {
+    for (let i = 0; i < cells.length; i += 3) {
       const x = cells[i],
         y = cells[i + 1],
-        prev = Math.max(0, i - 2),
-        next = Math.min(i + 2, cells.length - 2);
+        vertical = cells[i + 2],
+        prev = Math.max(0, i - 3);
       const dx = x - cells[prev],
         dy = y - cells[prev + 1];
-      const vertical =
-        Math.abs(cells[next + 1] - cells[prev + 1]) >
-        Math.abs(cells[next] - cells[prev]);
       let lo = -half + inset,
         hi = width - 1 - half - inset;
       if (overlap && dx && dy) {
@@ -301,11 +327,12 @@ export function generateRoad(p) {
   }
   const nw = worldToLatLng(left, top),
     se = worldToLatLng(right + 1, bottom + 1);
-  return {
-    id: crypto.randomUUID(),
+  const { dataUrl, paintedPx } = png(rows, w, h, colors);
+  const template = {
+    id: "",
     schemaVersion: "1",
     name: p.name || "道路作図",
-    image: { dataUrl: png(rows, w, h, colors), width: w, height: h },
+    image: { dataUrl, width: w, height: h },
     bounds: { north: nw.lat, west: nw.lng, south: se.lat, east: se.lng },
     opacity: 1,
     colorMetric: "lab",
@@ -317,4 +344,5 @@ export function generateRoad(p) {
     hasPlaced: true,
     visible: true,
   };
+  return { template, paintedPx };
 }

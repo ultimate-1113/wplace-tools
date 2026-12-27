@@ -5,10 +5,11 @@ import {
   parseWplaceURL, llzToWorldPixel, toLocal, toWplaceURL, toPixelCenterURL,
   worldToLatLng, summarizePointDetailed, summarizeMap, wplaceUrlToRoadUrls,
   planPolylineWorld, polylineSlopes, buildDebugText, paintAmount, pixelDistance,
-  calcFinishFromTwoPoints, readIntLike, formatDateTimeYMDHM,
 } from "../utils.js";
+import { calcFinishFromTwoPoints, readIntLike, formatDateTimeYMDHM } from "../finish-time.js";
 import { placeTemplate } from "../placement.js";
 import { formConditions, restoreConditions } from "../form-tools.js";
+import { dateTimeValue, finishConditions } from "../finish-conditions.js";
 
 function point(url) {
   const { lat, lng } = parseWplaceURL(url);
@@ -39,6 +40,39 @@ test("projection and general URLs preserve raw coordinates and map origin", () =
     const p = point(url);
     near(p.worldX % 1, ORIGIN.worldX % 1);
     near(p.worldY % 1, ORIGIN.worldY % 1);
+  }
+});
+
+test("Mercator edges stay in real cells and only the exact dateline wraps", () => {
+  const limit = worldToLatLng(0, 0).lat;
+  for (const [lat, y] of [[limit, 0], [-limit, SCALE - 1], [85.05112878, 0], [-85.05112878, SCALE - 1]]) {
+    for (const [lng, x] of [[-180, 0], [180, 0], [179.99999999999997, SCALE - 1]]) {
+      const url = `https://wplace.live/?lng=${lng}&lat=${lat}&zoom=0&select=1`;
+      const p = point(url);
+      assert.deepEqual([Math.floor(p.worldX), Math.floor(p.worldY)], [x, y]);
+      assert.deepEqual([p.tileX * MOD_TILE + p.tLocalX, p.tileY * MOD_TILE + p.tLocalY], [x, y]);
+      assert.deepEqual([p.chunkX * MOD_CHUNK + p.cLocalX, p.chunkY * MOD_CHUNK + p.cLocalY], [x, y]);
+      const placed = placeTemplate({ image: { width: 1, height: 1 } }, url);
+      assert.deepEqual([placed.x, placed.y], [x, y]);
+    }
+  }
+  assert.equal(paintAmount(llzToWorldPixel(0, -180), llzToWorldPixel(0, 180), 5, 1).dx, 0);
+});
+
+test("non-projectable URLs and invalid world cells never produce tiles, plans or paint totals", () => {
+  for (const [lat, lng] of [[85.05112879, 0], [-85.05112879, 0], [-86, 0], [0, -181], [0, Infinity], [NaN, 0]]) {
+    assert.throws(() => parseWplaceURL(`https://wplace.live/?lat=${lat}&lng=${lng}`), /URL/);
+    assert.throws(() => llzToWorldPixel(lat, lng));
+  }
+  for (const bad of [-0.001, SCALE, SCALE + 1, NaN, Infinity]) {
+    for (const [x, y] of [[bad, 5], [5, bad]]) {
+      const p = { worldX: x, worldY: y };
+      assert.throws(() => toPixelCenterURL(x, y));
+      assert.throws(() => planPolylineWorld({ x, y }, { x: 1, y: 1 }));
+      assert.throws(() => paintAmount(llzToWorldPixel(0, 0), p, 5, 1, true));
+      assert.throws(() => summarizePointDetailed("test", p));
+      if (bad !== SCALE) assert.throws(() => worldToLatLng(x, y));
+    }
   }
 });
 
@@ -192,6 +226,75 @@ test("finish estimates preserve reversed date/count pairs and reject stalled pro
   assert.equal(formatDateTimeYMDHM(r.finishDate), "2026/04/01 14:00");
   assert.throws(() => calcFinishFromTwoPoints(early, 600, late, 600), /進捗が0/);
   assert.throws(() => calcFinishFromTwoPoints(early, 600, late, 700), /残りが増えて/);
+});
+
+function clocks(dt1, dt2) {
+  return [dt1, dt2].map((value, i) => ({
+    id: "dt" + (i + 1), value, type: "datetime-local", cloneNode: () => ({}),
+  }));
+}
+
+function setZone(t, zone) {
+  const previous = process.env.TZ;
+  process.env.TZ = zone;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  });
+}
+
+test("spring transition shares each original instant in input order and restores in the reader's zone", t => {
+  setZone(t, "America/New_York");
+  const source = clocks("2026-03-08T03:30", "2026-03-08T01:30");
+  const params = finishConditions.save("finish-form", source);
+  assert.equal(params.get("dt1"), source[0].value);
+  assert.equal(params.get("dt1Utc"), "2026-03-08T07:30:00.000Z");
+  assert.equal(params.get("dt2Utc"), "2026-03-08T06:30:00.000Z");
+  const finish = ([a, b]) => calcFinishFromTwoPoints(dateTimeValue(a), 60, dateTimeValue(b), 120);
+  const expected = finish(source);
+  assert.equal(expected.minutes, 60);
+  assert.equal(expected.finishDate.toISOString(), "2026-03-08T08:30:00.000Z");
+  assert.throws(() => dateTimeValue(clocks("2026-03-08T02:30")[0]), /存在しない時刻/);
+  process.env.TZ = "Asia/Tokyo";
+  const target = clocks("", "");
+  assert.ok(finishConditions.load("finish-form", target, new URLSearchParams(params.toString())));
+  assert.deepEqual(target.map(f => f.value), ["2026-03-08T16:30", "2026-03-08T15:30"]);
+  assert.deepEqual(finish(target), expected);
+  assert.equal(formatDateTimeYMDHM(finish(target).finishDate), "2026/03/08 17:30");
+});
+
+test("repeated fall-back hour still distinguishes both instants on replay and re-sharing", t => {
+  setZone(t, "UTC");
+  const params = finishConditions.save("finish-form", clocks("2026-11-01T05:30", "2026-11-01T06:30"));
+  process.env.TZ = "America/New_York";
+  const fields = clocks("", "");
+  assert.ok(finishConditions.load("finish-form", fields, params));
+  assert.deepEqual(fields.map(f => f.value), ["2026-11-01T01:30", "2026-11-01T01:30"]);
+  const [early, late] = fields.map(dateTimeValue);
+  assert.equal(calcFinishFromTwoPoints(early, 120, late, 60).minutes, 60);
+  const shared = finishConditions.save("finish-form", fields);
+  for (const key of ["dt1Utc", "dt2Utc"]) assert.equal(shared.get(key), params.get(key));
+  fields[1].value = "2026-11-01T02:30";
+  assert.equal(dateTimeValue(fields[1]).toISOString(), "2026-11-01T07:30:00.000Z");
+  const legacy = new URLSearchParams({ calc: "finish-form", dt1: fields[0].value, dt2: fields[0].value });
+  assert.ok(finishConditions.load("finish-form", fields, legacy));
+  assert.equal(+dateTimeValue(fields[1]), +early);
+});
+
+test("invalid instant metadata never partially replaces an existing draft", () => {
+  const source = clocks("2026-01-01T10:00", "2026-01-01T11:00");
+  const fields = clocks("2025-01-01T10:00", "2025-01-01T11:00");
+  for (const corrupt of [
+    p => p.set("dt2Utc", "invalid"),
+    p => p.set("dt1Utc", "2026-02-31T10:00:00.000Z"),
+    p => p.delete("dt2Utc"),
+    p => p.append("dt1Utc", p.get("dt1Utc")),
+  ]) {
+    const params = finishConditions.save("finish-form", source);
+    corrupt(params);
+    assert.equal(finishConditions.load("finish-form", fields, params), false);
+    assert.deepEqual(fields.map(f => f.value), ["2025-01-01T10:00", "2025-01-01T11:00"]);
+  }
 });
 
 test("share fragments round-trip nested URLs, empty inputs and dates without mixing forms", () => {

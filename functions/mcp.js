@@ -5,17 +5,16 @@ import {
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import * as core from "../utils.js";
-import { generateRoad } from "../road.js";
+import { calcFinishFromTwoPoints } from "../finish-time.js";
+import { generateRoadWithStats } from "../road.js";
+import { identifyDrawing } from "../template-id.js";
 import { prepareDrawing, readDrawing } from "../server/road-spec.js";
 import { palette } from "../palette.js";
 import { catalogPage, get, share } from "../server/storage.js";
 import { LIMIT } from "../template.js";
 import { guardSubmission } from "../server/submission.js";
 import { neutralSource } from "../neutral.js";
-const point = (url) => {
-  const { lat, lng } = core.parseWplaceURL(url);
-  return core.llzToWorldPixel(lat, lng);
-};
+const point = core.worldPixelFromURL;
 function instant(s) {
   if (
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?$/.test(
@@ -72,8 +71,8 @@ export function server(db, origin, guard) {
     (p) => ({
       urls:
         p.mode === "forward"
-          ? [core.roadUrlToWplaceUrl(p.url, p.zoom || 20)]
-          : core.wplaceUrlToRoadUrls(p.url, p.zoom || 20),
+          ? [core.roadUrlToWplaceUrl(p.url, p.zoom)]
+          : core.wplaceUrlToRoadUrls(p.url, p.zoom),
     }),
   );
   tool("url_to_coordinates", "URL座標変換ツール", { url }, (p) => {
@@ -138,7 +137,7 @@ export function server(db, origin, guard) {
     (p) =>
       JSON.parse(
         JSON.stringify(
-          core.calcFinishFromTwoPoints(
+          calcFinishFromTwoPoints(
             instant(p.date1),
             p.remaining1,
             instant(p.date2),
@@ -164,19 +163,20 @@ export function server(db, origin, guard) {
     length: z.number().optional(),
     startAngle: z.number().optional(),
     endAngle: z.number().optional(),
-    width: z.number().optional(),
-    edge: z.number().optional(),
-    overlap: z.number().optional(),
+    width: z.number().int().min(1).max(128).optional(),
+    edge: z.number().int().min(0).max(64).describe("道路幅の半分以下。省略時は幅1なら0、それ以外は1").optional(),
+    overlap: z.union([z.literal(0), z.literal(1)]).optional(),
     color: swatch.optional(),
     edgeColor: swatch.optional(),
   };
   tool("generate_road", "道路作図・プレビュー・ダウンロード", road, (p) => {
     const { spec, params } = prepareDrawing(p);
-    const file = generateRoad(params),
+    const { template: file, paintedPx } = generateRoadWithStats(params),
       base = origin + "/api/road?spec=" + spec;
     return {
       width: file.image.width,
       height: file.image.height,
+      paintedPx,
       bounds: file.bounds,
       preview: base + "&format=png",
       download: base,
@@ -188,7 +188,7 @@ export function server(db, origin, guard) {
     new ResourceTemplate("road://drawing/{format}/{spec}", { list: undefined }),
     {},
     async (uri, { format, spec }) => {
-      const t = generateRoad(readDrawing(spec));
+      const { template: t } = generateRoadWithStats(readDrawing(spec));
       return {
         contents: [
           format === "png"
@@ -200,7 +200,7 @@ export function server(db, origin, guard) {
             : {
                 uri: uri.href,
                 mimeType: "application/json",
-                text: JSON.stringify(t),
+                text: JSON.stringify(await identifyDrawing(t)),
               },
         ],
       };

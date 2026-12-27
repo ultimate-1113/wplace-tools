@@ -1,5 +1,5 @@
 import "./menu.js";
-import { show, message, submitTemplate, invalidate } from "./template-view.js";
+import { show, message, submitTemplate, invalidate, invalidPlacement } from "./template-view.js";
 import { LIMIT, parseTemplate } from "./template.js";
 import { placeTemplate } from "./placement.js";
 import { initCatalog, loadCatalog } from "./catalog.js";
@@ -7,8 +7,7 @@ import { onRestore, saveDraft } from "./studio.js";
 const placement = document.getElementById("placement");
 const note = document.getElementById("publishNote");
 let original, position;
-function openTemplate(text) {
-  const template = parseTemplate(text);
+function openTemplate(text, template = parseTemplate(text)) {
   show(text, template);
   original = { text, template };
   position = "";
@@ -20,18 +19,19 @@ placement.oninput = () => {
   note.hidden = !selected || (!url && selected.text === original.text);
   try {
     if (!url) {
-      show(original.text, original.template, false);
+      invalidPlacement(false);
+      if (position) show(original.text, original.template, false);
+      else message("");
       position = "";
       return;
     }
     const { template, x, y } = placeTemplate(original.template, url);
-    if (position === x + "," + y) return;
-    show(JSON.stringify(template), template, false);
+    invalidPlacement(false);
+    if (position !== x + "," + y) show(JSON.stringify(template), template, false);
     position = x + "," + y;
     message(`設置地点（中心）: (${x}, ${y})`);
   } catch (err) {
-    position = null;
-    invalidate();
+    invalidPlacement(true);
     message(err.message);
   }
 };
@@ -49,6 +49,7 @@ el("output").addEventListener("edited", event => {
 });
 function resetSelection() {
   version++;
+  document.dispatchEvent(new Event("template-local"));
   selected = null;
   note.hidden = true;
   original = null;
@@ -74,9 +75,10 @@ upload.onchange = png.onchange = async event => {
   try {
     if (input === png) {
       const { importPng } = await import("./editor.js");
-      const text = JSON.stringify(await importPng(file));
+      const template = await importPng(file);
       if (token !== version) return;
-      openTemplate(text);
+      const text = JSON.stringify(template);
+      openTemplate(text, template);
       saveDraft(text);
       return;
     }

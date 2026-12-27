@@ -23,7 +23,8 @@ export function junction(p, width, begin) {
   if (p.kind === "roundabout") {
     const arms = number(p.arms ?? 4, 3, 8, "分岐数");
     if (!Number.isInteger(arms)) throw Error("分岐数は整数で指定してください");
-    arcTo(path(), 0, 0, r, 0, TAU);
+    // The full ring has no orientation. Keep its sampling phase fixed.
+    arcTo(begin(), center.x, center.y, r, 0, TAU);
     for (let i = 0; i < arms; i++) {
       const draw = path(i * TAU / arms);
       draw(0, -r);

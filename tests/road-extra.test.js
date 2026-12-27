@@ -17,10 +17,19 @@ function picture(params) {
   const { width, height, dataUrl } = image;
   const bytes = Buffer.from(dataUrl.split(",")[1], "base64");
   const idat = bytes.indexOf("IDAT");
-  const rows = inflateSync(bytes.subarray(idat + 4, idat + 4 + bytes.readUInt32BE(idat - 4)));
+  assert.deepEqual([...bytes.subarray(24, 26)], [2, 3]);
+  const packed = inflateSync(bytes.subarray(idat + 4, idat + 4 + bytes.readUInt32BE(idat - 4)));
+  const packedStride = 1 + Math.ceil(width / 4);
+  assert.equal(packed.length, packedStride * height);
   const stride = width + 1;
-  assert.equal(rows.length, stride * height);
-  for (let y = 0; y < height; y++) assert.equal(rows[y * stride], 0);
+  const rows = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    assert.equal(packed[y * packedStride], 0);
+    for (let x = 0; x < width; x++) {
+      const byte = packed[y * packedStride + 1 + (x >> 2)];
+      rows[y * stride + 1 + x] = (byte >> (6 - 2 * (x % 4))) & 3;
+    }
+  }
   const { worldX, worldY } = llzToWorldPixel(bounds.north, bounds.west);
   const left = Math.round(worldX) - origin, top = Math.round(worldY) - origin;
   function pixel(x, y) {
@@ -92,6 +101,32 @@ test("parallel lines use centre spacing and keep even widths and borders", () =>
   assert.ok(!picture({ ...p, edge: 2 }).rows.includes(1));
 });
 
+test("a slight tilt keeps a clear gap between minimum-spaced parallel roads", () => {
+  for (const vertical of [false, true]) {
+    for (const tilt of [-1, 1]) {
+      const end = vertical ? at(tilt, 100) : at(100, tilt);
+      const p = { kind: "line", start: center, end, width: 6, spacing: 7 };
+      const { pixel, components, image, bounds } = picture(p);
+      for (let i = 0; i <= 100; i++) {
+        const section = Array.from({ length: 21 }, (_, j) =>
+          vertical ? pixel(j - 10, i) : pixel(i, j - 10)).join("");
+        assert.match(section, /^0*21{4,5}20+21{4,5}20*$/, `section ${i}`);
+      }
+      assert.equal(components(), 2);
+      const reversed = generateRoad({ ...p, start: end, end: center });
+      assert.deepEqual(reversed.image, image);
+      assert.deepEqual(reversed.bounds, bounds);
+      assert.deepEqual(picture({ ...p, kind: "polyline", points: [center, end] }).image, image);
+    }
+  }
+});
+
+test("rounding a diagonal normal cannot reduce the projected spacing below the minimum", () => {
+  // The nearest integer normal (-2, 5) spans only 5 + 2 * 22 / 50 rows.
+  const p = { kind: "line", start: center, end: at(50, 22), width: 5, spacing: 6 };
+  for (const overlap of [0, 1]) assert.equal(picture({ ...p, overlap }).components(), 2);
+});
+
 test("diagonal cross-sections have exactly width + overlap pixels", () => {
   for (const width of [1, 2, 3, 4, 5, 6]) {
     for (const overlap of [0, 1]) {
@@ -158,6 +193,20 @@ test("neighbouring bends fit a shared tangent, with sharp, circular or spiral jo
   assert.notDeepEqual(rounded.image, eased.image);
 });
 
+test("opposite sharp turns share a short straight without adding their setbacks", () => {
+  const points = [at(-50, 0), center, at(0, 8), at(50, 8)];
+  const p = { kind: "polyline", corner: "sharp", points, spacing: 12, width: 3 };
+  const { pixel, components, image } = picture(p);
+  assert.equal(components(), 2);
+  for (const d of [-6, 6]) {
+    assert.equal(pixel(-40, d), 1);
+    assert.equal(pixel(40, 8 + d), 1);
+    for (let y = d; y <= 8 + d; y++) assert.equal(pixel(-d, y), 1);
+  }
+  assert.deepEqual(picture({ ...p, points: [...points].reverse() }).image, image);
+  assert.throws(() => generateRoad({ ...p, points: [...points.slice(0, 3), at(-50, 8)] }), /間隔/);
+});
+
 test("parallel paths follow the normals on straights and around corners", () => {
   const points = [at(-60, 0), center, at(0, 60)];
   const p = { radius: 25, length: 12, width: 3, spacing: 12 };
@@ -193,6 +242,43 @@ test("roundabout has an open centre, adjustable arms and clockwise rotation", ()
   assert.equal(three.pixel(32, 0), 1);
   assert.equal(three.pixel(0, 32), 0);
   assert.equal(three.pixel(-16, -28), 1);
+});
+
+test("rotation moves only the arms of a roundabout", () => {
+  const p = { kind: "roundabout", center, radius: 50, arms: 4 };
+  const base = picture(p);
+  for (const rotation of [90, 180, 270, 360]) {
+    const rotated = picture({ ...p, rotation });
+    assert.deepEqual(rotated.bounds, base.bounds);
+    assert.deepEqual(rotated.image, base.image);
+  }
+  const diagonal = picture({ ...p, rotation: 45 });
+  assert.equal(diagonal.pixel(0, -90), 0);
+  assert.equal(diagonal.pixel(60, -60), 1);
+  for (let y = -53; y <= 53; y++) {
+    for (let x = -53; x <= 53; x++) {
+      if (Math.min(Math.abs(x), Math.abs(y), Math.abs(Math.abs(x) - Math.abs(y))) > 5)
+        assert.equal(diagonal.pixel(x, y), base.pixel(x, y), `ring at ${x},${y}`);
+    }
+  }
+});
+
+test("a single clothoid keeps its full width and both edges along sloping tangents", () => {
+  const p = {
+    kind: "clothoid", start: at(-200, 50), intersection: center, end: at(50, 200),
+    radius: 50, length: 20, width: 5, edge: 1, overlap: 1,
+  };
+  for (const reverse of [false, true]) {
+    const { pixel } = picture(reverse ? { ...p, start: p.end, end: p.start } : p);
+    for (let i = 80; i < 180; i++) {
+      for (const section of [
+        Array.from({ length: 60 }, (_, x) => pixel(x, i)),
+        Array.from({ length: 60 }, (_, y) => pixel(-i, y)),
+      ]) {
+        assert.match(section.join(""), /^0*21{3,4}20*$/, `tangent at ${i}`);
+      }
+    }
+  }
 });
 
 test("cloverleaf and trumpet ramps join the main roads without crossing borders", () => {
@@ -240,10 +326,13 @@ test("worker posts matching text and template, then only an error on failure", a
   globalThis.self = { postMessage: (value) => messages.push(value) };
   t.after(() => { delete globalThis.self; });
   await import("../road-worker.js");
-  self.onmessage({ data: { kind: "line", start: center, end: at(5, 0) } });
-  self.onmessage({ data: { kind: "polyline", points: [] } });
+  const params = { kind: "line", start: center, end: at(5, 0), width: 1 };
+  await self.onmessage({ data: { params } });
+  await self.onmessage({ data: { params: { kind: "polyline", points: [] } } });
   assert.equal(messages.length, 2);
   assert.deepEqual(parseTemplate(messages[0].text), messages[0].template);
+  assert.ok(messages[0].template.id);
+  assert.equal(messages[0].paintedPx, 6);
   assert.deepEqual(Object.keys(messages[1]), ["error"]);
   assert.match(messages[1].error, /地点URL/);
 });

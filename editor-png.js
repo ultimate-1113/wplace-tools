@@ -4,6 +4,7 @@ import { boundsOf, cachedColorIndex, checkSize, rectOf, sameRect } from "./edito
 
 const prefix = "data:image/png;base64,";
 const signature = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+const importedPixels = new WeakMap();
 const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
   for (let j = 0; j < 8; j++) i = (i >>> 1) ^ (i & 1 ? 0xedb88320 : 0);
   return i;
@@ -46,7 +47,7 @@ function chunk(name, bytes) {
 function indexedRows({ width, height, pixels }, ids, depth) {
   const stride = 1 + Math.ceil(width * depth / 8);
   const rows = new Uint8Array(stride * height);
-  // Index zero, filter bytes and end-of-row padding are already transparent/zero.
+  // Transparent pixels, when present, always have index zero.
   const index = cachedColorIndex(color => ids.get(color));
   let last = 0, id = 0;
   for (let y = 0, i = 0; y < height; y++) {
@@ -65,10 +66,29 @@ function indexedRows({ width, height, pixels }, ids, depth) {
   return rows;
 }
 
+async function deflate(rows, limit) {
+  const stream = new CompressionStream("deflate");
+  const writer = stream.writable.getWriter();
+  const [buffer] = await Promise.all([
+    new Response(stream.readable).arrayBuffer(), writer.write(rows), writer.close(),
+  ]);
+  return buffer.byteLength <= limit ? new Uint8Array(buffer) : null;
+}
+
+function subFilter(rows, width) {
+  const stride = width * 4 + 1;
+  for (let start = 0; start < rows.length; start += stride) {
+    rows[start] = 1;
+    // Work backwards so the left RGBA sample is still unfiltered.
+    for (let i = start + stride - 1; i > start + 4; i--) rows[i] -= rows[i - 4];
+  }
+}
+
 // Avoid Canvas's premultiplied-alpha round trip, even for nearly invisible colors.
-async function encode(frame, stats) {
+async function encode(frame, stats, maxBytes) {
   const { width, height, pixels } = frame;
-  const size = stats ? stats.colors.length + 1 : Infinity;
+  const transparent = stats?.total !== pixels.length;
+  const size = stats ? stats.colors.length + Number(transparent) : Infinity;
   const indexed = size <= 256;
   const depth = size <= 2 ? 1 : size <= 4 ? 2 : size <= 16 ? 4 : 8;
   const header = new Uint8Array(13);
@@ -79,13 +99,15 @@ async function encode(frame, stats) {
   const parts = [signature, chunk("IHDR", header)];
   let rows;
   if (indexed) {
-    const rgb = [0, 0, 0], alpha = [0], ids = new Map([[0, 0]]);
-    for (const c of stats.colors) {
+    const rgb = [], alpha = [], ids = new Map();
+    const colors = transparent ? [0, ...stats.colors] : stats.colors;
+    for (const c of colors) {
       ids.set(c, ids.size);
       rgb.push(c >>> 24, (c >>> 16) & 255, (c >>> 8) & 255);
       alpha.push(c & 255);
     }
-    parts.push(chunk("PLTE", Uint8Array.from(rgb)), chunk("tRNS", Uint8Array.from(alpha)));
+    parts.push(chunk("PLTE", Uint8Array.from(rgb)));
+    if (alpha.some(a => a !== 255)) parts.push(chunk("tRNS", Uint8Array.from(alpha)));
     rows = indexedRows(frame, ids, depth);
   } else {
     const stride = width * 4 + 1;
@@ -94,25 +116,30 @@ async function encode(frame, stats) {
     for (let y = 0; y < height; y++)
       for (let x = 0; x < width; x++) out.setUint32(y * stride + 1 + x * 4, pixels[y * width + x]);
   }
-  const stream = new CompressionStream("deflate");
-  const writer = stream.writable.getWriter();
-  const [buffer] = await Promise.all([
-    new Response(stream.readable).arrayBuffer(), writer.write(rows), writer.close(),
-  ]);
-  const compressed = new Uint8Array(buffer);
-  if (compressed.length * 4 / 3 > LIMIT) throw Error("編集後の .wplace が 1.5 MB を超えます");
+  // IDAT and IEND each need 12 bytes in addition to the compressed payload.
+  const limit = maxBytes - parts.reduce((sum, part) => sum + part.length, 0) - 24;
+  let compressed = await deflate(rows, limit);
+  if (!compressed && !indexed) {
+    subFilter(rows, width);
+    compressed = await deflate(rows, limit);
+  }
+  if (!compressed) throw Error("編集後の .wplace が 1.5 MB を超えます");
   return dataUrl([...parts, chunk("IDAT", compressed), chunk("IEND", new Uint8Array())]);
 }
 
-export async function toTemplate(template, frame, stats, partName) {
+export async function toTemplate(template, frame, stats, partName, merged = false) {
   const { width, height } = frame;
-  const bounds = !partName && sameRect(frame, rectOf(template)) ? template.bounds : boundsOf(frame);
-  const image = { ...template.image, width, height, dataUrl: await encode(frame, stats) };
+  const preserve = !merged && !partName && sameRect(frame, rectOf(template));
+  const bounds = preserve ? template.bounds : boundsOf(frame);
+  const image = { ...template.image, width, height, dataUrl: prefix };
   const next = { ...template, image, bounds };
   if (partName) {
     next.id = crypto.randomUUID();
     next.name = partName;
   }
+  // Only the Base64 payload is missing. Each four available bytes fit three PNG bytes.
+  const remaining = LIMIT - new TextEncoder().encode(JSON.stringify(next)).length;
+  image.dataUrl = await encode(frame, stats, Math.floor(remaining / 4) * 3);
   parseTemplate(JSON.stringify(next));
   return next;
 }
@@ -240,8 +267,18 @@ async function decode(bytes, rect, signal) {
 }
 
 export async function readFrame(template, signal) {
+  signal?.throwIfAborted();
   const rect = rectOf(template);
-  const binary = atob(template.image.dataUrl.slice(prefix.length));
+  const { image } = template;
+  const cached = importedPixels.get(image);
+  if (cached) {
+    // Hand off the mutable buffer only once; diff needs an independent baseline.
+    importedPixels.delete(image);
+    const pixels = cached.pixels.deref();
+    if (pixels && cached.dataUrl === image.dataUrl && cached.width === rect.width && cached.height === rect.height)
+      return { ...rect, pixels };
+  }
+  const binary = atob(image.dataUrl.slice(prefix.length));
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
   return decode(bytes, rect, signal);
@@ -262,6 +299,9 @@ export async function importPng(file) {
     opacity: 1, colorMetric: "lab", dithering: false, useLegacyColors: false,
     colorPaletteMode: "all", order: 0, locked: false, hasPlaced: true, visible: true,
   }));
-  await decode(bytes, rect);
+  const { pixels } = await decode(bytes, rect);
+  // Import validates the whole PNG even if the editor is never opened. Do not pin up to 16 MiB.
+  if (typeof WeakRef === "function")
+    importedPixels.set(template.image, { ...template.image, pixels: new WeakRef(pixels) });
   return template;
 }

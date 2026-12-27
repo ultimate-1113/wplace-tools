@@ -8,10 +8,10 @@ export function createStroke(include, overlap, width) {
   const even = width % 2 === 0;
   let remaining = 4 * MAX_LENGTH;
 
-  function begin() {
+  function begin(side = 0) {
     // Keep only rounded vertices until the bounds are known. Interpolate
     // straight sections directly into the PNG instead of storing every seed.
-    const path = { points: new Int32Array(32), used: 0 };
+    const path = { points: new Int32Array(32), used: 0, side };
     paths.push(path);
     let x, y;
     return (px, py) => {
@@ -71,7 +71,7 @@ export function createStroke(include, overlap, width) {
       }
     }
 
-    for (const { points, used } of paths) {
+    for (const { points, used, side } of paths) {
       let x = points[0], y = points[1], lastVertical;
       for (let j = 2; j < used; j += 2) {
         const a = x, b = y, dx = points[j] - x, dy = points[j + 1] - y;
@@ -84,7 +84,8 @@ export function createStroke(include, overlap, width) {
           const nx = Math.round(a + dx * i / steps);
           const ny = Math.round(b + dy * i / steps);
           if (overlap && x !== nx && y !== ny) {
-            if (x < nx) add(nx, y, vertical);
+            // Bridge parallel stair steps on the outside, away from the gap.
+            if (side ? side * dx * dy < 0 : x < nx) add(nx, y, vertical);
             else add(x, ny, vertical);
           }
           add(nx, ny, vertical);

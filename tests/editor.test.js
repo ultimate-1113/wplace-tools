@@ -52,6 +52,21 @@ test("official RGBA and generated indexed overlays preserve metadata and exact c
   }
 });
 
+test("only merging snaps the official half-cell bounds when the footprint is unchanged", async () => {
+  const base = await readFrame(official);
+  const layer = image(1, [0x123456ff], base.x, base.y);
+  const merged = merge(base, layer, offsetFor(base, layer, "bounds"));
+  const stats = histogram(merged);
+  const edited = await toTemplate(official, merged, stats);
+  assert.deepEqual(edited.bounds, official.bounds);
+  const output = await toTemplate(official, merged, stats, undefined, true);
+  assert.notDeepEqual(output.bounds, official.bounds);
+  assert.deepEqual(output.bounds, boundsOf({ x: 1023952, y: 1023952, width: 97, height: 97 }));
+  assert.deepEqual(await readFrame(output), merged);
+  assert.equal(output.id, official.id);
+  assert.equal(output.name, official.name);
+});
+
 test("transparent pixels, black, off-palette colors and partial alpha are distinct", async () => {
   const f = image(3, [0, 255, 0x12345601, 0x123456ff, 0x12345601, 0xffffffff]);
   const stats = histogram(f);
@@ -103,6 +118,26 @@ test("indexed PNG packs odd rows MSB first at every palette cutoff, then falls b
   }
 });
 
+test("opaque palettes use index zero for a color and fit all 256 entries", async () => {
+  for (const [n, depth] of [[2, 1], [4, 2], [16, 4], [256, 8], [257, 8]]) {
+    const colors = Array.from({ length: n }, (_, i) => i * 256 + 255);
+    const frame = image(n, [...colors, ...colors.reverse()]);
+    const output = await toTemplate(road, frame, histogram(frame));
+    const data = bytes(output);
+    assert.equal(data[24], depth);
+    assert.equal(data[25], n <= 256 ? 3 : 6);
+    if (n <= 256) {
+      assert.equal(data.readUInt32BE(data.indexOf("PLTE") - 4), n * 3);
+      assert.equal(data.indexOf("tRNS"), -1);
+    }
+    assert.deepEqual(await readFrame(output), frame);
+  }
+  const frame = image(256, Array.from({ length: 256 }, (_, i) => i * 256 + (i ? 255 : 1)));
+  const output = await toTemplate(road, frame, histogram(frame));
+  assert.equal(bytes(output)[25], 3);
+  assert.deepEqual(await readFrame(output), frame);
+});
+
 function chunk(name, data) {
   const result = Buffer.alloc(12 + data.length);
   result.writeUInt32BE(data.length);
@@ -122,6 +157,68 @@ function png(width, height, depth, type, interlaced, rows, extra = []) {
     chunk("IDAT", deflateSync(Uint8Array.from(rows))), chunk("IEND", []),
   ], "test.png");
 }
+
+test("PNG import hands pixels to the first edit only, respecting placement and aborts", async t => {
+  const inflate = t.mock.method(globalThis, "DecompressionStream");
+  const template = await importPng(png(2, 1, 8, 0, 0, [0, 0, 255]));
+  assert.equal(inflate.mock.callCount(), 1);
+  const expected = image(2, [255, 0xffffffff]);
+  const placed = { ...template, bounds: boundsOf(expected) };
+  await assert.rejects(readFrame(placed, AbortSignal.abort()), { name: "AbortError" });
+  const working = await readFrame(placed);
+  assert.equal(inflate.mock.callCount(), 1);
+  assert.deepEqual(working, expected);
+  working.pixels[0] = 0;
+  assert.deepEqual(await readFrame(placed), expected);
+  assert.equal(inflate.mock.callCount(), 2);
+});
+
+test("replacing the imported image data cannot reuse stale pixels", async () => {
+  const template = await importPng(png(1, 1, 8, 0, 0, [0, 0]));
+  const replacement = await importPng(png(1, 1, 8, 0, 0, [0, 255]));
+  template.image.dataUrl = replacement.image.dataUrl;
+  assert.deepEqual([...(await readFrame(template)).pixels], [0xffffffff]);
+});
+
+test("a one-pixel edit of a 1,440,000-pixel gradient retries full-color PNG with Sub", async () => {
+  const width = 1200, height = 1200, stride = width * 4 + 1;
+  const rows = Buffer.alloc(stride * height);
+  // Up-filtered input: green increments by one per row, red and blue vary horizontally.
+  const up = Buffer.from([0, 1, 0, 0]);
+  for (let x = 0; x < width; x++) rows.set([x, 0, x >>> 2, 255], 1 + x * 4);
+  for (let y = 1; y < height; y++) {
+    rows[y * stride] = 2;
+    rows.fill(up, y * stride + 1, (y + 1) * stride);
+  }
+  const template = await importPng(png(width, height, 8, 6, 0, rows));
+  const frame = await readFrame(template);
+  assert.equal(frame.pixels[width * 17 + 8], 0x081102ff);
+  const point = { x: 600, y: 600 };
+  assert.ok(drawLine(frame, point, point, 0x12345601, "none"));
+  const output = await toTemplate(template, frame, histogram(frame));
+  const data = bytes(output), idat = data.indexOf("IDAT");
+  assert.equal(data[25], 6);
+  const encoded = inflateSync(data.subarray(idat + 4, idat + 4 + data.readUInt32BE(idat - 4)));
+  for (let y = 0; y < height; y++) assert.equal(encoded[y * stride], 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(output)) <= LIMIT);
+  assert.deepEqual(await readFrame(output), frame);
+});
+
+test("Sub retry accounts for UTF-8 metadata and the exact Base64 size of the whole template", async () => {
+  const frame = image(512, Array.from({ length: 512 }, (_, i) => i * 256 + 255));
+  const stats = histogram(frame);
+  const template = await toTemplate({ ...road, note: "" }, frame, stats);
+  const room = LIMIT - Buffer.byteLength(JSON.stringify(template));
+  template.note = "あ".repeat(Math.floor(room / 3)) + "x".repeat(room % 3);
+  assert.deepEqual(await toTemplate(template, frame, stats), template);
+  template.note += "x";
+  const output = await toTemplate(template, frame, stats);
+  assert.equal(output.note, template.note);
+  assert.ok(bytes(output).length < bytes(template).length);
+  assert.deepEqual(await readFrame(output), frame);
+  template.note += "x".repeat(4096);
+  await assert.rejects(toTemplate(template, frame, stats), /1.5 MB/);
+});
 
 test("PNG filters, packed samples, transparency key, 16-bit and Adam7 scan order", async () => {
   const pixels = async file => [...(await readFrame(await importPng(file))).pixels];

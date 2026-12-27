@@ -1,10 +1,11 @@
 import "./menu.js";
 import { palette } from "./palette.js";
 import { show, message, invalidate } from "./template-view.js";
+import { onRestore } from "./studio.js";
 const form = document.getElementById("road");
 const submit = form.querySelector('button[type="submit"]');
 const output = document.getElementById("output");
-let active;
+let active, validated, revision = 0;
 
 for (const [name, selected] of [
   ["color", "Yellow"],
@@ -58,12 +59,14 @@ export function readRoadParams() {
 }
 
 function stop() {
-  active?.terminate();
+  active?.cancel();
   active = undefined;
   submit.disabled = false;
 }
 
 function clear(status = "") {
+  revision++;
+  validated = undefined;
   stop();
   invalidate();
   output.hidden = true;
@@ -81,34 +84,61 @@ form.addEventListener("change", refresh);
 form.addEventListener("invalid", () => clear(), true);
 form.addEventListener("reset", () => queueMicrotask(refresh));
 
-import("./design-settings.js").then(({ setupDesign }) => setupDesign(form, readRoadParams));
+onRestore(async text => {
+  stop();
+  const token = ++revision;
+  const { parseTemplate } = await import("./template.js");
+  if (token === revision) show(text, parseTemplate(text));
+});
+
+// Validation runs off the main thread and never replaces an edited preview.
+function generate(params, validationOnly) {
+  const signature = JSON.stringify(params);
+  if (validationOnly && signature === validated) return true;
+  if (active) return active.done;
+  if (!validationOnly) clear();
+  message("作図中…");
+  submit.disabled = true;
+  const failed = "作図できませんでした。ページを再読み込みしてください。";
+  const job = active = {};
+  job.done = new Promise(resolve => {
+    let worker;
+    job.cancel = () => {
+      worker?.terminate();
+      resolve(false);
+    };
+    const finish = (data) => {
+      if (active !== job) return;
+      worker?.terminate();
+      active = undefined;
+      submit.disabled = false;
+      let error = data?.error;
+      if (!error) {
+        try {
+          if (!validationOnly) {
+            show(data.text, data.template, true, data.paintedPx);
+            if (matchMedia("(max-width: 54rem)").matches)
+              output.scrollIntoView({ block: "nearest" });
+          }
+          validated = signature;
+        } catch { error = failed; }
+      }
+      message(error || "");
+      resolve(!error);
+    };
+    try {
+      worker = new Worker(new URL('./road-worker.js', import.meta.url), {type:'module'});
+      worker.onerror = worker.onmessageerror = () => finish({ error: failed });
+      worker.onmessage = ({ data }) => finish(data);
+      worker.postMessage({ params, validationOnly });
+    } catch { finish({ error: failed }); }
+  });
+  return job.done;
+}
+import("./design-settings.js").then(({ setupDesign }) =>
+  setupDesign(form, readRoadParams, params => generate(params, true), revision !== 0));
 
 form.onsubmit = (event) => {
   event.preventDefault();
-  clear("作図中…");
-  submit.disabled = true;
-  const failed = "作図できませんでした。ページを再読み込みしてください。";
-  try {
-    const worker = new Worker(new URL('./road-worker.js', import.meta.url), {type:'module'});
-    active = worker;
-    worker.onerror = worker.onmessageerror = () => {
-      if (active === worker) clear(failed);
-    };
-    worker.onmessage = ({ data }) => {
-      if (active !== worker) return;
-      if (data?.error) return clear(data.error);
-      stop();
-      try {
-        const { text, template } = data;
-        show(text, template);
-        if (matchMedia("(max-width: 54rem)").matches)
-          output.scrollIntoView({ block: "nearest" });
-      } catch {
-        clear(failed);
-      }
-    };
-    worker.postMessage(readRoadParams());
-  } catch {
-    clear(failed);
-  }
+  generate(readRoadParams(), false);
 };

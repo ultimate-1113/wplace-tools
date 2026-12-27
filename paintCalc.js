@@ -1,6 +1,6 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { SCALE, parseWplaceURL, llzToWorldPixel, summarizeMap, summarizePointDetailed, paintAmount, pixelDistance } from './utils.js';
+import { SCALE, worldPixelFromURL, summarizeMap, summarizePointDetailed, paintAmount, pixelDistance } from './utils.js';
 /* -----------------------------------------------------
  * メイン処理
  * ----------------------------------------------------- */
@@ -12,10 +12,8 @@ setupCalculator(form, "URL解析エラー: ", (replay) => {
   const roadWidth = document.getElementById("roadWidth").valueAsNumber;
   const overlapWidth = Number(document.getElementById("overlapWidth").value);
 
-  const { lat: lat1, lng: lng1 } = parseWplaceURL(url1);
-  const { lat: lat2, lng: lng2 } = parseWplaceURL(url2);
-  const p1 = llzToWorldPixel(lat1, lng1);
-  const p2 = llzToWorldPixel(lat2, lng2);
+  const p1 = worldPixelFromURL(url1);
+  const p2 = worldPixelFromURL(url2);
 
   const rawDx = pixelDistance(p1.worldX, p2.worldX);
   let wrap;

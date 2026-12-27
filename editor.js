@@ -1,7 +1,7 @@
 import { parseTemplate } from "./template.js";
 import {
   MAX_CACHED_COLORS, differences, gaps, histogram, history, merge, mergeRect, offsetFor, pixelAt,
-  replaceColor, sameRect, strokeStats, transform, unevenEdges,
+  rectOf, replaceColor, sameRect, strokeStats, transform, unevenEdges,
 } from "./editor-core.js";
 import { readFrame, toTemplate } from "./editor-png.js";
 import { fileStem, loadFile, loadPublic, splitFiles } from "./editor-io.js";
@@ -17,7 +17,7 @@ function historyEntry(frame, template, stats) {
   return { frame, template, stats: stats.colors.length <= MAX_CACHED_COLORS ? stats : undefined };
 }
 
-export function mountEditor(container, template, onChange) {
+export function mountEditor(container, template, onChange, setBusy = () => {}) {
   mounts.get(container)?.();
   const controller = new AbortController(), { signal } = controller;
   const ui = panel(container), colors = colorPanel(ui);
@@ -39,8 +39,12 @@ export function mountEditor(container, template, onChange) {
   async function run(message, action, immediate = false) {
     if (busy || signal.aborted) return;
     busy = true;
+    const focused = document.activeElement;
+    setBusy(true);
     main.cancel();
     small.cancel();
+    ui.png.removeAttribute("href");
+    ui.parts.inert = true;
     ui.field.disabled = true;
     ui.root.setAttribute("aria-busy", "true");
     status(message);
@@ -58,6 +62,13 @@ export function mountEditor(container, template, onChange) {
       busy = false;
       ui.field.disabled = !historyState;
       ui.root.setAttribute("aria-busy", "false");
+      if (!signal.aborted) {
+        setBusy(false);
+        ui.parts.inert = false;
+        if (historyState) ui.png.href = historyState.current.template.image.dataUrl;
+        if (document.activeElement === document.body && ui.field.contains(focused))
+          (focused.matches(":disabled") || focused.hidden ? ui.canvas : focused).focus({ preventScroll: true });
+      }
     }
   }
 
@@ -153,7 +164,7 @@ export function mountEditor(container, template, onChange) {
       let stats, output;
       try {
         stats = strokeStats(next, historyState.current.stats, patch?.changes);
-        output = await toTemplate(historyState.current.template, next, stats);
+        output = await toTemplate(historyState.current.template, next, stats, undefined, merged);
         signal.throwIfAborted();
       } catch (err) {
         if (stroke && !signal.aborted) {
@@ -165,7 +176,7 @@ export function mountEditor(container, template, onChange) {
       historyState.push(historyEntry(next, output, stats), patch);
       if (merged) removeLayer();
       refresh(stats, !sameRect(before, next) || merged ? true : undefined, !!stroke);
-      onChange(output);
+      onChange(output, stats);
     }, !!stroke);
   }
 
@@ -174,9 +185,10 @@ export function mountEditor(container, template, onChange) {
     main.cancel();
     const before = frame();
     historyState[direction]();
-    refresh(historyState.current.stats || histogram(frame()), !sameRect(before, frame()) ? true : undefined);
+    const stats = historyState.current.stats || histogram(frame());
+    refresh(stats, !sameRect(before, frame()) ? true : undefined);
     status("");
-    onChange(historyState.current.template);
+    onChange(historyState.current.template, stats);
   }
   ui.undo.onclick = () => travel("undo");
   ui.redo.onclick = () => travel("redo");
@@ -363,5 +375,14 @@ export function mountEditor(container, template, onChange) {
     ui.field.hidden = false;
     refresh(stats, true);
   });
+  cleanup.move = next => {
+    if (busy || !historyState) return false;
+    main.cancel();
+    const stats = historyState.current.stats || histogram(frame());
+    const moved = { ...frame(), ...rectOf(next) };
+    historyState.push(historyEntry(moved, next, stats));
+    refresh(stats, false);
+    return true;
+  };
   return cleanup;
 }

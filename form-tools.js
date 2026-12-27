@@ -19,7 +19,23 @@ export function restoreConditions(id, fields, params) {
   return true;
 }
 
-export function setupCalculator(form, prefix, calculate) {
+function revealResult(result) {
+  if (!window.matchMedia("(max-width: 54rem)").matches) return;
+  const view = window.visualViewport;
+  const top = Math.max(view?.offsetTop ?? 0, document.querySelector(".app-header")?.getBoundingClientRect().bottom ?? 0);
+  const bottom = view ? view.offsetTop + view.height : window.innerHeight;
+  // The first row can be the input coordinates, not the answer.
+  const answer = result.querySelector(
+    "#requiredPx, #bendLocal, #tileCoord, #outFinish, .box:not([hidden]) > [id^=outputCoord]",
+  ).getBoundingClientRect();
+  if (answer.top < top || answer.bottom > bottom) {
+    const start = result.getBoundingClientRect().top - top;
+    window.scrollBy({ top: Math.max(start, answer.bottom - bottom) });
+  }
+}
+
+export function setupCalculator(form, prefix, calculate, conditions = {}) {
+  const { save = formConditions, load = restoreConditions, forget } = conditions;
   const fields = [...form.querySelectorAll(".field input[id], .field select[id]")];
   const key = "wplace:calculator:" + form.id;
   const result = document.getElementById("result");
@@ -35,7 +51,7 @@ export function setupCalculator(form, prefix, calculate) {
   link.readOnly = true;
   link.hidden = true;
   link.setAttribute("aria-label", "共有URL");
-  const snapshot = () => formConditions(form.id, fields);
+  const snapshot = draft => save(form.id, fields, draft);
   let calculated;
 
   function button(label, onClick) {
@@ -49,7 +65,13 @@ export function setupCalculator(form, prefix, calculate) {
   button("共有URLをコピー", async () => {
     const url = new URL(location.href);
     url.search = "";
-    url.hash = calculated ?? snapshot();
+    try {
+      url.hash = calculated ?? snapshot();
+    } catch (err) {
+      error.textContent = prefix + err.message;
+      error.focus();
+      return;
+    }
     link.value = url.href;
     link.hidden = false;
     try {
@@ -65,6 +87,7 @@ export function setupCalculator(form, prefix, calculate) {
 
   button("入力をクリア", () => {
     form.reset();
+    for (const field of fields) forget?.(field);
     invalidate();
     detachShare();
     try {
@@ -100,10 +123,11 @@ export function setupCalculator(form, prefix, calculate) {
 
   function edit(event) {
     if (!fields.includes(event.target)) return;
+    forget?.(event.target);
     invalidate();
     detachShare();
     try {
-      localStorage.setItem(key, snapshot().toString());
+      localStorage.setItem(key, snapshot(true).toString());
     } catch {
       status.textContent = "この端末では入力内容を保存できません。";
     }
@@ -116,7 +140,7 @@ export function setupCalculator(form, prefix, calculate) {
       error.textContent = invalid.labels[0].textContent + ": " + invalid.validationMessage;
       invalid.setAttribute("aria-invalid", "true");
       invalid.setAttribute("aria-errormessage", error.id);
-      invalid.focus();
+      if (!replay) invalid.focus();
       return;
     }
     try {
@@ -127,8 +151,10 @@ export function setupCalculator(form, prefix, calculate) {
       result.hidden = false;
     } catch (err) {
       error.textContent = prefix + err.message;
-      error.focus();
+      if (!replay) error.focus();
+      return;
     }
+    if (!replay) revealResult(result);
   }
 
   function restore() {
@@ -143,7 +169,7 @@ export function setupCalculator(form, prefix, calculate) {
         return;
       }
     }
-    if (!restoreConditions(form.id, fields, params)) {
+    if (!load(form.id, fields, params)) {
       if (shared) {
         invalidate();
         error.textContent = "共有URLの計算条件を復元できませんでした。";

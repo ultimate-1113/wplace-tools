@@ -24,3 +24,4 @@
 #road:has(#spacing:disabled) .field:has(#overlap) {
   grid-column: 1/-1;
 }
+#output p:has(#painted[hidden]) { display: none; }

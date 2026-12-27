@@ -29,12 +29,12 @@ function isVersionCache(name) {
   return name.startsWith(prefix) && /^[a-f0-9]{64}$/.test(name.slice(prefix.length));
 }
 
-function validate(url, response) {
+function validate(url, response, expected = assets.get(url)) {
   const headers = response.headers;
   const type = headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
   if (
     response.status !== 200 || response.type !== "basic" || response.redirected ||
-    response.url !== url || !assets.get(url)?.test(type) ||
+    response.url !== url || !expected?.test(type) ||
     /\b(?:private|no-store)\b/i.test(headers.get("Cache-Control")) ||
     /\*|\b(?:cookie|authorization)\b/i.test(headers.get("Vary"))
   ) throw Error("Not a public static response: " + url);
@@ -52,17 +52,21 @@ async function download(url, integrity, cache) {
   }));
 }
 
+async function verified(url, integrity, name, expected) {
+  const response = await caches.match(url, { cacheName: name });
+  if (!response) return;
+  // Cache Storage is writable by the page. Only a worker's compiled digest is trusted.
+  validate(url, response, expected);
+  const hash = await crypto.subtle.digest("SHA-256", await response.clone().arrayBuffer());
+  if ("sha256-" + btoa(String.fromCharCode(...new Uint8Array(hash))) === integrity)
+    return response;
+}
+
 async function asset(url, integrity, previous) {
   if (previous) {
     try {
-      const response = await caches.match(url, { cacheName: previous });
-      if (response) {
-        // Cache Storage is writable by the page. Never trust a URL or a cache name alone.
-        validate(url, response);
-        const hash = await crypto.subtle.digest("SHA-256", await response.clone().arrayBuffer());
-        if ("sha256-" + btoa(String.fromCharCode(...new Uint8Array(hash))) === integrity)
-          return response;
-      }
+      const response = await verified(url, integrity, previous);
+      if (response) return response;
     } catch {
       // An unreadable or invalid entry is a miss, not a reason to modify the old cache.
     }
@@ -105,6 +109,32 @@ async function activate() {
 
 self.addEventListener("activate", (event) => event.waitUntil(activate()));
 
+// A tab opened online may have newer HTML than its controlling worker. Consult
+// the waiting worker's manifest, not unrelated caches, for those hashed chunks.
+self.addEventListener("message", ({ data, ports }) => {
+  if (data?.type === "asset-integrity" && ports[0])
+    ports[0].postMessage({ name: cacheName, integrity: entries.get(data.url) });
+});
+
+async function updatedAsset(worker, url, extension) {
+  const { port1, port2 } = new MessageChannel();
+  let timer;
+  try {
+    const entry = await new Promise(resolve => {
+      timer = setTimeout(resolve, 1500);
+      port1.onmessage = event => resolve(event.data);
+      worker.postMessage({ type: "asset-integrity", url }, [port2]);
+    });
+    if (entry?.integrity && isVersionCache(entry.name))
+      return await verified(url, entry.integrity, entry.name, mediaTypes[extension]);
+  } catch {
+    // A superseded worker or evicted cache can still fall back to the network.
+  } finally {
+    clearTimeout(timer);
+    port1.close();
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET" || request.headers.has("Range") || request.headers.has("Authorization"))
@@ -119,6 +149,11 @@ self.addEventListener("fetch", (event) => {
     if (url.search && !(key === sharedPage && /^\?id=[\w-]{16}$/.test(url.search))) return;
   } else if (assets.has(url.href)) {
     key = url.href;
+  } else if (self.registration.waiting && url.href.startsWith(scope)) {
+    const match = /^assets\/(?:[\w-]+\/)*[\w-][\w.-]*-[A-Z0-9]{8}\.(?:m?(js)|(css))$/.exec(url.href.slice(scope.length));
+    if (match) event.respondWith(updatedAsset(self.registration.waiting, url.href, match[1] || match[2])
+      .then(response => response || fetch(request)));
+    return;
   }
   if (!key) return;
   const cached = () => caches.match(key, { cacheName }).catch(() => undefined);

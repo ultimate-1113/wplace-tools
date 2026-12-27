@@ -1,11 +1,12 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { formatDateTimeYMDHM, calcFinishFromTwoPoints, readIntLike } from './utils.js';
+import { dateTimeValue, finishConditions } from './finish-conditions.js';
+import { formatDateTimeYMDHM, calcFinishFromTwoPoints, readIntLike } from './finish-time.js';
 const form = document.getElementById("finish-form");
 
 setupCalculator(form, "計算エラー: ", () => {
-  const dt1 = document.getElementById("dt1").value;
-  const dt2 = document.getElementById("dt2").value;
+  const dt1 = dateTimeValue(document.getElementById("dt1"));
+  const dt2 = dateTimeValue(document.getElementById("dt2"));
   const rem1 = readIntLike(document.getElementById("rem1").value);
   const rem2 = readIntLike(document.getElementById("rem2").value);
 
@@ -31,4 +32,4 @@ setupCalculator(form, "計算エラー: ", () => {
       `人数=${r.people}`,
       `完成日=${formatDateTimeYMDHM(r.finishDate)}`
     ].join("\n");
-});
+}, finishConditions);

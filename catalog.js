@@ -1,18 +1,28 @@
 const el = id => document.getElementById(id);
 const catalog = el("catalog");
+const search = el("search");
 const selectedId = () => new URLSearchParams(location.search).get("id");
 const current = selectedId();
 const nav = window.navigation;
 const pageSize = 12;
-let page = 0, pending, observer, timer, scrollTimer, opened;
+const stacked = () => !matchMedia("(min-width: 54rem)").matches;
+let page = 0, pending, observer, timer, scrollTimer, opened, snapshot;
 let starts = [null];
+let local = false, composing = false, query = search.value;
+
+document.addEventListener("template-local", () => {
+  local = true;
+  // The dynamic import of moderation.js may not have finished yet.
+  el("moderation").dataset.templateLocal = "1";
+  catalog.querySelector("[aria-current]")?.removeAttribute("aria-current");
+});
 
 function saveView() {
   if (selectedId() !== current) return;
   // A pending search must not reuse cursors from the previous query.
   const index = timer ? 0 : page;
   const view = {
-    id: current, search: el("search").value, scope: el("scope").value,
+    id: current, search: timer ? search.value : query, scope: el("scope").value,
     officialOnly: el("officialOnly").checked, thumbnails: el("thumbnails").checked,
     page: index, starts: starts.slice(0, index + 1), scrollTop: timer ? 0 : catalog.scrollTop,
   };
@@ -31,11 +41,13 @@ function select(event, id) {
   const view = saveView();
   if (!view) return;
   // Give each entry its own view, then let the normal page boot load the work.
-  if (id !== current) {
-    try {
-      history.pushState({ catalog: { ...view, id } }, "", event.currentTarget.href);
-    } catch { return; }
-  }
+  const revealTemplate = stacked() ? id : null;
+  try {
+    if (id !== current)
+      history.pushState({ catalog: { ...view, id }, revealTemplate }, "", event.currentTarget.href);
+    else if (revealTemplate)
+      history.replaceState({ ...history.state, catalog: view, revealTemplate }, "");
+  } catch { return; }
   event.preventDefault();
   location.reload();
 }
@@ -52,6 +64,14 @@ window.addEventListener("pagehide", saveView);
 window.addEventListener("popstate", () => {
   if (selectedId() !== current) location.reload();
 });
+function refreshList() {
+  if (snapshot && !document.hidden) loadCatalog(page, catalog.scrollTop);
+}
+window.addEventListener("pageshow", event => {
+  if (event.persisted) refreshList();
+});
+document.addEventListener("visibilitychange", refreshList);
+document.addEventListener("template-moderated", () => loadCatalog(page, catalog.scrollTop));
 
 function readList(key) {
   try {
@@ -81,9 +101,9 @@ function createRow(item, favorites) {
   const link = document.createElement("a");
   link.href = "?id=" + item.id;
   link.onclick = event => select(event, item.id);
-  if (item.id === current) {
+  if (!local && item.id === current) {
     link.setAttribute("aria-current", "page");
-    remember(item.id);
+    if (el("scope").value !== "recent") remember(item.id);
   }
   link.dataset.id = item.id;
   const title = document.createElement("bdi");
@@ -158,15 +178,29 @@ function updateImages() {
 export function initCatalog(initial) {
   opened = initial;
   const view = nav?.currentEntry?.getState()?.catalog ?? history.state?.catalog;
-  if (view?.id === current) {
-    el("search").value = view.search;
+  const restore = view?.id === current;
+  if (restore) {
+    query = search.value = view.search;
     el("scope").value = view.scope;
     el("officialOnly").checked = view.officialOnly;
     el("thumbnails").checked = view.thumbnails;
     starts = view.starts.slice();
     page = view.page;
-    loadCatalog(page, view.scrollTop);
-  } else loadCatalog();
+  }
+  const loaded = loadCatalog(page, restore ? view.scrollTop : 0);
+  // Consume the click before awaiting either request, even if the user goes back.
+  if (!current || history.state?.revealTemplate !== current) return;
+  try {
+    history.replaceState({ ...history.state, revealTemplate: null }, "");
+  } catch { return; }
+  Promise.all([initial, loaded]).then(([work]) => {
+    if (!work?.image) return;
+    requestAnimationFrame(() => {
+      const output = el("output");
+      if (!local && selectedId() === current && !output.hidden && stacked())
+        output.scrollIntoView({ block: "start" });
+    });
+  });
 }
 
 export async function loadCatalog(targetPage = page, scrollTop = 0) {
@@ -179,14 +213,18 @@ export async function loadCatalog(targetPage = page, scrollTop = 0) {
   const scope = el("scope").value;
   const ids = scope === "all" ? null : readList(scope);
   const params = new URLSearchParams({
-    q: el("search").value.trim(), limit: ids ? 50 : pageSize,
+    q: query.trim(), limit: ids ? 50 : pageSize,
   });
   if (el("officialOnly").checked) params.set("official", "1");
   if (ids) params.set("ids", ids.join(","));
   else if (starts[targetPage]) params.set("cursor", starts[targetPage]);
+  // Only paging can reuse a private list. An explicit load always revalidates it.
+  const key = ids && scope + ":" + params;
+  const cached = targetPage !== page && snapshot?.key === key ? snapshot.items : null;
+  snapshot = undefined;
   try {
-    let items = [], nextCursor;
-    if (!ids || ids.length) {
+    let items = cached ?? [], nextCursor;
+    if (!cached && (!ids || ids.length)) {
       const response = await fetch("/api/templates?" + params, { signal });
       if (!response.ok) throw Error();
       nextCursor = response.headers.get("X-Next-Cursor");
@@ -195,7 +233,10 @@ export async function loadCatalog(targetPage = page, scrollTop = 0) {
     if (signal.aborted) return;
     page = targetPage;
     if (ids) {
-      items = items.sort((a,b) => ids.indexOf(a.id) - ids.indexOf(b.id)).slice(page * pageSize);
+      if (!cached) items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+      snapshot = { key, items };
+      page = Math.min(page, Math.max(0, Math.ceil(items.length / pageSize) - 1));
+      items = items.slice(page * pageSize);
     } else {
       starts.length = page + 1;
       if (nextCursor) starts.push(nextCursor);
@@ -221,17 +262,31 @@ export async function loadCatalog(targetPage = page, scrollTop = 0) {
   }
 }
 
-function reload() {
+function cancelSearch() {
   clearTimeout(timer);
   timer = undefined;
+}
+function reload() {
+  cancelSearch();
+  if (!composing) query = search.value;
   page = 0;
   starts.length = 1;
   loadCatalog();
 }
-el("search").oninput = () => {
-  clearTimeout(timer);
+search.addEventListener("compositionstart", () => {
+  composing = true;
+  cancelSearch();
+});
+function scheduleSearch(event) {
+  cancelSearch();
+  if (composing || event.isComposing) return;
   timer = setTimeout(reload, 200);
-};
+}
+search.addEventListener("compositionend", event => {
+  composing = false;
+  scheduleSearch(event);
+});
+search.oninput = scheduleSearch;
 el("scope").onchange = el("officialOnly").onchange = reload;
 el("thumbnails").onchange = () => {
   updateImages();

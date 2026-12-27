@@ -1,47 +1,73 @@
-import { attachEditor, resetEditor, onRestore, saveDraft } from "./studio.js";
-let source, objectUrl, key;
+import { attachEditor, resetEditor, positionEditor, pauseEditor, saveDraft } from "./studio.js";
+let source, objectUrl, key, pending;
+let busy = false, invalid = false;
 const el = (id) => document.getElementById(id);
+const share = el("share"), shared = el("shared"), placement = el("placement");
+function syncLinks() {
+  const ready = objectUrl && !busy && !invalid;
+  if (ready) el("download").href = objectUrl;
+  else el("download").removeAttribute("href");
+  if (placement) placement.disabled = busy;
+  shared.hidden = !ready;
+  share.disabled = !ready || pending === key;
+}
+export function invalidPlacement(value) {
+  invalid = value;
+  pauseEditor(value);
+  syncLinks();
+}
 export function message(value) {
   el("message").textContent = value;
 }
 export function invalidate() {
   resetEditor();
+  busy = invalid = false;
   resetLinks();
 }
 function resetLinks() {
-  key = source = undefined;
+  key = source = pending = undefined;
   URL.revokeObjectURL(objectUrl);
-  el("download").removeAttribute("href");
-  el("share").disabled = true;
-  el("shared").removeAttribute("href");
-  el("shared").textContent = "";
+  objectUrl = undefined;
+  shared.removeAttribute("href");
+  shared.textContent = "";
+  share.textContent = "共有リンクを発行";
+  syncLinks();
 }
-export function show(text, template, updateImage = true) {
+export function show(text, template, updateImage = true, paintedPx) {
+  if (!updateImage && positionEditor(template)) {
+    resetLinks();
+    render(text, template, false);
+    saveDraft(text);
+    return;
+  }
   invalidate();
-  render(text, template, updateImage);
+  render(text, template, updateImage, paintedPx);
   if (el("road") || !updateImage) saveDraft(text);
-  attachEditor(template, next => {
+  attachEditor(template, (next, stats) => {
     const updated = JSON.stringify(next);
     resetLinks();
-    render(updated, next, true);
+    render(updated, next, true, stats.total);
     saveDraft(updated);
     el("output").dispatchEvent(new CustomEvent("edited", { detail: { text: updated, template: next } }));
+  }, value => {
+    busy = value;
+    syncLinks();
   });
 }
-if (el("road")) onRestore(async text => {
-  const { parseTemplate } = await import("./template.js");
-  show(text, parseTemplate(text));
-});
-function render(text, template, updateImage) {
+function render(text, template, updateImage, paintedPx) {
   source = text;
   key = crypto.randomUUID();
   objectUrl = URL.createObjectURL(
     new Blob([text], { type: "application/json" }),
   );
-  el("download").href = objectUrl;
   if (updateImage) el("preview").src = template.image.dataUrl;
+  const count = el("painted");
+  if (count) {
+    count.hidden = paintedPx == null;
+    count.value = paintedPx == null ? "" : paintedPx.toLocaleString() + " px";
+  }
   el("output").hidden = false;
-  el("share").disabled = false;
+  syncLinks();
   message("");
 }
 export async function submitTemplate(source, current, listed = false) {
@@ -56,17 +82,37 @@ export async function submitTemplate(source, current, listed = false) {
   if (!r.ok) throw Error(data.error);
   return data.url;
 }
-el("share").onclick = async () => {
+share.onclick = async () => {
   const current = key;
-  el("share").disabled = true;
+  if (!current || share.disabled) return;
+  if (shared.href) {
+    try {
+      await navigator.clipboard.writeText(shared.href);
+      if (current === key) message("共有URLをコピーしました。");
+    } catch {
+      if (current !== key) return;
+      const range = document.createRange();
+      range.selectNodeContents(shared);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      shared.focus();
+    }
+    return;
+  }
+  pending = key;
+  syncLinks();
   try {
     const url = await submitTemplate(source, current);
     if (current !== key) return;
-    el("shared").href = url;
-    el("shared").textContent = el("shared").href;
+    shared.href = url;
+    shared.textContent = shared.href;
+    share.textContent = "共有URLをコピー";
   } catch (e) {
     if (current === key) message(e.message);
   } finally {
-    if (current === key) el("share").disabled = false;
+    if (current === key) {
+      pending = undefined;
+      syncLinks();
+    }
   }
 };

@@ -46,7 +46,7 @@ async function generate() {
 function worker(script, storage, failure = {}) {
   const handlers = {};
   const self = {
-    registration: { scope },
+    registration: { scope, waiting: failure.waiting },
     location: new URL("sw.js", scope),
     clients: { claim: async () => {} },
     addEventListener(name, handler) { handlers[name] = handler; },
@@ -103,8 +103,9 @@ function worker(script, storage, failure = {}) {
       ...failure.response,
     };
   }
-  runInNewContext(script, { self, URL, caches, fetch, Response, crypto, btoa });
+  runInNewContext(script, { self, URL, caches, fetch, Response, crypto, btoa, MessageChannel, setTimeout, clearTimeout });
   return {
+    postMessage(data, ports) { handlers.message({ data, ports }); },
     lifecycle(name) {
       let result;
       handlers[name]({ waitUntil(promise) { result = promise; } });
@@ -120,6 +121,26 @@ function worker(script, storage, failure = {}) {
     },
   };
 }
+
+test("new HTML can use only verified waiting-worker assets while older tabs stay open", async t => {
+  await fixture(t);
+  const storage = new Map();
+  const old = await generate();
+  await worker(old, storage).lifecycle("install");
+  const file = "assets/road-worker-ABCDEFGH.js";
+  await writeFile("dist/" + file, "new worker");
+  const waiting = worker(await generate(), storage);
+  await waiting.lifecycle("install");
+  const active = worker(old, storage, { waiting });
+  assert.equal((await active.request(file, "same-origin")).body, "new worker");
+  assert.equal((await active.request(bundles[1], "cors")).body, bundles[1]);
+  for (const path of [file + "?id=test", "api/templates", "assets/private.js"])
+    assert.equal(active.request(path, "cors"), undefined);
+  const next = [...storage.values()].at(-1);
+  next.get(scope + file).body = "modified";
+  await assert.rejects(active.request(file, "cors"), /Offline/);
+  await assert.rejects(active.request("assets/notBuilt-12345678.js", "cors"), /Offline/);
+});
 
 test("only the eight public shells, manifest, icon and hashed bundles are reusable", async (t) => {
   await fixture(t);

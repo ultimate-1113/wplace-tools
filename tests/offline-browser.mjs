@@ -1,6 +1,6 @@
 // Run against local Pages after a build, or use --traffic for isolated HTTP measurements.
 import assert from "node:assert/strict";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -122,6 +122,22 @@ async function measureTraffic() {
     assert.equal(first.length, new Set(first).size, "duplicate asset transfers");
     assert.deepEqual(html, []);
     assert.deepEqual(icon, ["icon.svg"]);
+    const bundle = (await readdir("dist/assets")).find(name => name.startsWith("road-worker-"));
+    const newer = "assets/road-worker-TEST2026.js";
+    await cp("dist/assets/" + bundle, "dist/" + newer);
+    assert.deepEqual(await update("worker update"), [newer]);
+    await page.context().setOffline(true);
+    const result = await page.evaluate(path => new Promise((resolve, reject) => {
+      const worker = new Worker(path, { type: "module" });
+      worker.onerror = () => reject(Error("New worker not cached"));
+      worker.onmessage = e => {
+        worker.terminate();
+        resolve(e.data);
+      };
+      worker.postMessage({ params: { kind: "circle", center: "https://wplace.live/?lat=0&lng=0", radius: 8 } });
+    }), newer);
+    assert.equal(result.template.image.width, 21);
+    await page.context().setOffline(false);
     await page.close();
     await checkOffline(origin, true);
   } finally {

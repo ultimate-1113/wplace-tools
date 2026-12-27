@@ -4,11 +4,12 @@ const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 
 // A nearest-neighbor sample can miss an entire one-cell road at fit zoom.
 // Project occupied cells instead, scanning only the visible part of each image.
-function paintSmall(buffer, frame, diff, marks, ox, oy, scale, first, end) {
+function paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, first, end) {
   const { width, height, data } = buffer;
   first = clamp(first, 0, height);
   end = clamp(end, 0, height);
   data.fill(0, first * width * 4, end * width * 4);
+  sources.fill(0, first * width, end * width);
   const out = new DataView(data.buffer);
   function project(image, removed) {
     const dx = image.x - frame.x, dy = image.y - frame.y;
@@ -37,6 +38,8 @@ function paintSmall(buffer, frame, diff, marks, ox, oy, scale, first, end) {
         } else if (marked) c = 0xff2762ff;
         else if (marks && out.getUint32(dest) === 0xff2762ff) continue;
         out.setUint32(dest, c);
+        // The last visible contributor wins. Zero means no source in this frame.
+        sources[row + col] = removed ? 0 : i + 1;
       }
     }
   }
@@ -47,7 +50,9 @@ function paintSmall(buffer, frame, diff, marks, ox, oy, scale, first, end) {
 export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }) {
   const ctx = canvas.getContext("2d");
   const on = (event, handler) => canvas.addEventListener(event, handler, { signal });
-  let frame, diff, marks, anchor, drag, buffer, animation, firstRow, endRow;
+  const touches = new Map();
+  let pinch;
+  let frame, diff, marks, anchor, drag, buffer, sources, animation, firstRow, endRow;
   let cx, cy, scale, fitScale, fitted = true;
   const left = () => Math.round(canvas.width / 2 - cx * scale);
   const top = () => Math.round(canvas.height / 2 - cy * scale);
@@ -61,6 +66,18 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
   }
 
   function cell(p) {
+    if (scale < 1) {
+      const px = Math.floor(p.x), py = Math.floor(p.y);
+      // A click can arrive before the first repaint after a zoom or a stroke.
+      if (!drag && animation && py >= firstRow && py < endRow) {
+        cancelAnimationFrame(animation);
+        paint();
+      }
+      const i = px >= 0 && px < canvas.width ? sources?.[py * canvas.width + px] : 0;
+      if (i) return { x: (i - 1) % frame.width, y: Math.floor((i - 1) / frame.width) };
+      // For a blank pixel choose a cell that actually projects into it.
+      return { x: Math.ceil((px - left()) / scale), y: Math.ceil((py - top()) / scale) };
+    }
     return { x: Math.floor((p.x - left()) / scale), y: Math.floor((p.y - top()) / scale) };
   }
 
@@ -73,8 +90,10 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     // Render the viewport only. No world-sized or zoom-sized Canvas allocations.
     buffer ??= ctx.createImageData(w, h);
     const bytes = buffer.data;
-    if (scale < 1) paintSmall(buffer, frame, diff, marks, ox, oy, scale, firstRow, endRow);
-    else for (let py = 0, i = 0; py < h; py++) {
+    if (scale < 1) {
+      sources ??= new Uint32Array(w * h);
+      paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, firstRow, endRow);
+    } else for (let py = 0, i = 0; py < h; py++) {
       const y = Math.floor((py - oy) / scale);
       for (let px = 0; px < w; px++, i += 4) {
         const x = Math.floor((px - ox) / scale);
@@ -149,21 +168,62 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     render();
   }
 
-  function zoom(factor, point) {
-    if (!frame || drag || !scale) return;
-    if (!factor) return update(true);
-    const next = clamp(scale * factor, fitScale, 64);
-    if (point) {
-      cx += (point.x - canvas.width / 2) * (1 / scale - 1 / next);
-      cy += (point.y - canvas.height / 2) * (1 / scale - 1 / next);
+  function zoomOrigin(point) {
+    if (scale < 1) {
+      const at = cell(point);
+      return { x: at.x + .5, y: at.y + .5 };
     }
+    return { x: (point.x - left()) / scale, y: (point.y - top()) / scale };
+  }
+
+  function zoomTo(value, point, origin) {
+    const next = clamp(value, fitScale, 64);
     scale = next >= 1 ? Math.round(next) : next;
+    if (point) {
+      function center(size, cursor, source) {
+        // Below 1x, match paintSmall's projection of the cell's top-left corner.
+        const offset = scale < 1
+          ? Math.floor(cursor) - Math.floor(Math.floor(source) * scale)
+          : cursor - source * scale;
+        return (size / 2 - offset) / scale;
+      }
+      cx = center(canvas.width, point.x, origin.x);
+      cy = center(canvas.height, point.y, origin.y);
+    }
     update(scale <= fitScale);
   }
 
-  function move(e) {
+  function zoom(factor, point) {
+    if (!frame || drag || touches.size || !scale) return;
+    if (!factor) return update(true);
+    zoomTo(scale * factor, point, point && zoomOrigin(point));
+  }
+
+  function fingers() {
+    const [a, b] = touches.values();
+    return {
+      center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+    };
+  }
+
+  function startPinch() {
+    const { center, distance } = fingers();
+    pinch = { origin: zoomOrigin(center), distance, scale };
+  }
+
+  function move(e, ending = false) {
     if (!frame || !scale) return;
-    const point = position(e), at = cell(point);
+    const point = position(e);
+    if (touches.has(e.pointerId)) {
+      touches.set(e.pointerId, point);
+      if (touches.size === 2) {
+        const { center, distance } = fingers();
+        zoomTo(pinch.scale * distance / pinch.distance, center, pinch.origin);
+      }
+      if (!drag) return;
+    }
+    let at = cell(point);
     hover?.(inside(frame, at) ? at : null);
     if (!drag || drag.id !== e.pointerId) return;
     if (drag.mode === "pan") {
@@ -173,12 +233,24 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
       update(false);
       return;
     }
+    if (!drag.stroke) return;
+    if (drag.pending) {
+      if (Math.hypot(point.x - drag.pending.x, point.y - drag.pending.y) < 4) {
+        if (!ending) return;
+        at = drag.start;
+      }
+      drag.pending = null;
+    }
+    // A repaint can expose a different cell under a stationary eraser.
+    if (scale < 1 && drag.lastPoint && Math.floor(point.x) === Math.floor(drag.lastPoint.x) &&
+        Math.floor(point.y) === Math.floor(drag.lastPoint.y)) return;
+    drag.lastPoint = point;
     at.x = clamp(at.x, 0, frame.width - 1);
     at.y = clamp(at.y, 0, frame.height - 1);
     if (drag.last && drag.last.x === at.x && drag.last.y === at.y) return;
     const line = drag.mode === "line";
     if (line && drag.last) drag.stroke.reset();
-    const from = line ? drag.start : drag.last || at;
+    const from = line || !drag.last ? drag.start : drag.last;
     drag.stroke.draw(from, at);
     // Reproject complete display rows: erasing a road can reveal another
     // cell in the same screen pixel. Include the previous line preview.
@@ -193,48 +265,84 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     render(Math.floor(oy + min * scale), Math.floor(oy + max * scale) + 1);
   }
 
-  function release() {
-    const id = drag.id;
-    drag = null;
+  function release(id) {
+    if (touches.delete(id)) {
+      pinch = null;
+      if (touches.size === 2) startPinch();
+    }
     if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
   }
 
+  function discardStroke() {
+    if (drag?.stroke && drag.last) {
+      drag.stroke.reset();
+      render();
+    }
+    drag = null;
+  }
+
   function cancel() {
-    if (!drag) return;
-    drag.stroke?.reset();
-    release();
-    render();
+    const id = drag?.id;
+    discardStroke();
+    if (id !== undefined) release(id);
+    for (const touch of touches.keys()) release(touch);
   }
 
   on("pointerdown", e => {
-    if (!frame || drag || e.button !== 0 || !scale) return;
+    if (!frame || e.button !== 0 || !scale) return;
+    const touch = e.pointerType === "touch";
+    if (touches.size ? !touch : drag) return;
     const config = tool();
     if (!config) return;
-    const point = position(e), at = cell(point);
+    const point = position(e);
+    if (touch) {
+      touches.set(e.pointerId, point);
+      canvas.setPointerCapture(e.pointerId);
+      if (touches.size > 1) {
+        // Keep both captures, but never commit a preview from the first finger.
+        discardStroke();
+        if (touches.size === 2) startPinch();
+        return;
+      }
+    }
     if (config.mode === "pan") {
       drag = { id: e.pointerId, mode: "pan", last: point };
     } else {
+      const at = cell(point);
       if (!inside(frame, at)) return;
-      if (config.mode === "pick" || config.mode === "anchor") return pick(at);
+      if (config.mode === "pick" || config.mode === "anchor") {
+        if (!touch) return pick(at);
+        drag = { id: e.pointerId, mode: config.mode, start: at };
+        return;
+      }
       drag = { mode: config.mode, start: at, id: e.pointerId,
+        pending: touch ? point : null,
         mirrorY: ["y", "both", "point"].includes(config.symmetry),
         stroke: beginStroke(frame, config.color, config.symmetry) };
     }
-    canvas.setPointerCapture(e.pointerId);
+    if (!touch) canvas.setPointerCapture(e.pointerId);
     move(e);
   });
   on("pointermove", move);
   on("pointerleave", () => hover?.(null));
   on("pointerup", e => {
-    if (drag?.id !== e.pointerId) return;
-    move(e);
-    const { stroke } = drag;
-    release();
+    if (drag?.id !== e.pointerId) {
+      if (touches.has(e.pointerId)) release(e.pointerId);
+      return;
+    }
+    move(e, true);
+    const { stroke, mode, start } = drag;
+    drag = null;
+    release(e.pointerId);
+    if (mode === "pick" || mode === "anchor") return pick(start);
     const patch = stroke?.finish();
     if (patch) commit(stroke, patch);
   });
   for (const event of ["pointercancel", "lostpointercapture"])
-    on(event, e => { if (e.pointerId === drag?.id) cancel(); });
+    on(event, e => {
+      if (e.pointerId === drag?.id) cancel();
+      else if (touches.has(e.pointerId)) release(e.pointerId);
+    });
   on("wheel", e => {
     if (!e.ctrlKey || !frame) return;
     e.preventDefault();
@@ -245,7 +353,7 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     if (canvas.clientWidth <= 8 || canvas.clientHeight <= 8) return;
     canvas.width = canvas.clientWidth;
     canvas.height = canvas.clientHeight;
-    buffer = null;
+    buffer = sources = null;
     update(fitted);
   });
   observer.observe(canvas);
@@ -254,7 +362,7 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     cancel();
     cancelAnimationFrame(animation);
     canvas.width = canvas.height = 0;
-    frame = diff = marks = buffer = null;
+    frame = diff = marks = buffer = sources = null;
   });
   return {
     zoom, cancel,

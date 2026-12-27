@@ -1,0 +1,73 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  MAP_TOP_LEFT, MAP_BOTTOM_RIGHT, MAP_SCALE, ORIGIN, SCALE, worldPixelFromURL,
+  isWithinRoadMapBounds, roadUrlToWplaceUrl, wplaceUrlToRoadUrls,
+  toWplaceURL, toPixelCenterURL,
+} from "../utils.js";
+
+const url = ({ lat, lng }) => `https://wplace.live/?lat=${lat}&lng=${lng}`;
+const cell = input => {
+  const { worldX, worldY } = worldPixelFromURL(input);
+  return [Math.floor(worldX), Math.floor(worldY)];
+};
+const [west, north] = cell(url(MAP_TOP_LEFT));
+const [east, south] = cell(url(MAP_BOTTOM_RIGHT));
+
+test("every one of the 7176 bottom-row cells is reachable in both directions", () => {
+  assert.equal(east - west + 1, 7176);
+  for (let x = west; x <= east; x++) {
+    const map = toPixelCenterURL(x, south);
+    const candidates = wplaceUrlToRoadUrls(roadUrlToWplaceUrl(map));
+    assert.ok(candidates.some(candidate => cell(candidate)[0] === x), map);
+    for (const candidate of candidates) {
+      assert.equal(cell(candidate)[1], south);
+      assert.ok(isWithinRoadMapBounds(candidate));
+      assert.doesNotThrow(() => roadUrlToWplaceUrl(candidate));
+    }
+  }
+});
+
+test("road map boundaries include the corner cells but not their outside neighbors", () => {
+  for (const x of [west, east]) for (const y of [north, south]) {
+    for (const fraction of [0.00001, 0.5, 0.99999]) {
+      const map = toWplaceURL(x + fraction, y + fraction);
+      assert.ok(isWithinRoadMapBounds(map));
+      const returned = wplaceUrlToRoadUrls(roadUrlToWplaceUrl(map)).map(cell);
+      assert.ok(returned.some(([rx, ry]) => rx === x && ry === y), map);
+    }
+  }
+  for (const [x, y] of [[west - 1, north], [east + 1, north], [west, north - 1], [east, south + 1]]) {
+    const map = toPixelCenterURL(x, y);
+    assert.equal(isWithinRoadMapBounds(map), false);
+    assert.throws(() => roadUrlToWplaceUrl(map), /範囲外/);
+  }
+  for (const y of [north - 1, south + 1]) {
+    const row = y - Math.floor(ORIGIN.worldY);
+    assert.throws(() => wplaceUrlToRoadUrls(toWplaceURL(SCALE / 2, (row + 0.5) * SCALE / MAP_SCALE)), /対応しません/);
+  }
+});
+
+test("India overlap uses actual map columns, returns right then left, and preserves zoom zero", () => {
+  for (const [lng, count] of [
+    [61.171874, 1], [61.171875, 2], [61.1719, 2], [70, 2],
+    [89.296874, 2], [89.296875, 1], [89.2969, 1], [89.29696255927732, 1],
+  ]) {
+    const maps = wplaceUrlToRoadUrls(url({ lat: 0, lng }), 0);
+    assert.equal(maps.length, count, String(lng));
+    if (count === 2) assert.equal(cell(maps[0])[0] - cell(maps[1])[0], MAP_SCALE);
+    for (const map of maps) {
+      assert.ok(isWithinRoadMapBounds(map));
+      const site = roadUrlToWplaceUrl(map, 0);
+      for (const link of [map, site]) assert.equal(new URL(link).searchParams.get("zoom"), "0");
+      assert.ok(wplaceUrlToRoadUrls(site, 0).includes(map));
+    }
+  }
+});
+
+test("both dateline spellings map to the same column and adjacent cells stay distinct", () => {
+  const maps = lng => wplaceUrlToRoadUrls(url({ lat: 0, lng }));
+  assert.deepEqual(maps(180), maps(-180));
+  assert.equal(cell(maps(-180)[0])[0], Math.floor(ORIGIN.worldX));
+  assert.equal(cell(maps(179.999999)[0])[0], Math.floor(ORIGIN.worldX) - 1);
+});

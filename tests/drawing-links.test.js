@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { generateRoad } from "../road.js";
+import { readFrame } from "../editor-png.js";
 import { toPixelCenterURL, SCALE } from "../utils.js";
 import { prepareDrawing, readDrawing } from "../server/road-spec.js";
 import { sharedRoadFields } from "../design-settings.js";
@@ -49,7 +50,7 @@ for (const input of [
     assert.deepEqual(drawn.image, original.image);
     assert.deepEqual(drawn.bounds, original.bounds);
     for (const s of [spec, encodeURIComponent(JSON.stringify(input))]) {
-      const response = get(endpoint(s));
+      const response = await get(endpoint(s));
       assert.equal(response.status, 200);
       const file = await response.json();
       assert.deepEqual(file.image, original.image);
@@ -76,6 +77,34 @@ test("MCP plan links include the vertical leg and end at the requested cell", as
   assert.deepEqual(plan.links, [center, at(0, 980), at(1, 1000)].map(url => url.replace("zoom=15", "zoom=18")));
 });
 
+test("HTTP and MCP produce stable files, distinct placements and actual paint counts", async () => {
+  const input = { kind: "line", start: center, end: at(10, 0) };
+  const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).structuredContent;
+  const { requiredPx } = await call("calculate_paint", { start: input.start, end: input.end });
+  assert.equal(requiredPx, 45);
+  const drawing = await call("generate_road", input);
+  const file = await (await get(drawing.download)).json();
+  assert.equal(drawing.paintedPx, 63);
+  assert.equal((await readFrame(file)).pixels.filter(Boolean).length, drawing.paintedPx);
+  assert.match(file.id, /^[\da-f]{8}-[\da-f]{4}-8[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+  assert.deepEqual(await (await get(drawing.download)).json(), file);
+  const moved = await call("generate_road", { ...input, start: at(1, 0), end: at(11, 0) });
+  const shifted = await (await get(moved.download)).json();
+  assert.deepEqual(file.image, shifted.image);
+  assert.notEqual(file.id, shifted.id);
+  const thin = await call("generate_road", { kind: "circle", radius: 50, center, width: 1 });
+  assert.equal(thin.width, 101);
+});
+
+test("MCP preserves an explicit map zoom of zero in both directions", async () => {
+  const urls = async (url, mode) => (await rpc("tools/call", {
+    name: "convert_map_url", arguments: { url, mode, zoom: 0 },
+  })).structuredContent.urls;
+  const [map] = await urls(center, "reverse");
+  const [world] = await urls(map, "forward");
+  for (const url of [map, world]) assert.equal(new URL(url).searchParams.get("zoom"), "0");
+});
+
 test("128 annotated URLs fit a compact HTTP and MCP link without passing through metadata", async () => {
   const points = Array.from({ length: 128 }, (_, i) => at(i * 4, 0));
   const input = { kind: "polyline", corner: "sharp", points };
@@ -86,8 +115,9 @@ test("128 annotated URLs fit a compact HTTP and MCP link without passing through
   assert.equal(result.download, endpoint(prepareDrawing(input).spec));
   for (const uri of [result.preview, result.download, ...result.resources])
     assert.ok(Buffer.byteLength(uri) < 2048);
-  assert.deepEqual((await get(result.download).json()).image, expected.image);
-  const png = get(result.preview);
+  const downloaded = await (await get(result.download)).json();
+  assert.deepEqual(downloaded.image, expected.image);
+  const png = await get(result.preview);
   assert.equal(png.headers.get("Content-Type"), "image/png");
   const bytes = Buffer.from(await png.arrayBuffer());
   for (const uri of [result.resources[0], "road://drawing/png/" + encodeURIComponent(JSON.stringify(input))]) {
@@ -95,15 +125,16 @@ test("128 annotated URLs fit a compact HTTP and MCP link without passing through
     assert.equal(contents[0].blob, bytes.toString("base64"));
   }
   const { contents } = await rpc("resources/read", { uri: result.resources[1] });
-  assert.deepEqual(JSON.parse(contents[0].text).bounds, expected.bounds);
+  assert.deepEqual(downloaded.bounds, expected.bounds);
+  assert.deepEqual(JSON.parse(contents[0].text), downloaded);
 });
 
-test("invalid tokens and out-of-world packed points fail, including wrong point counts", () => {
+test("invalid tokens and out-of-world packed points fail, including wrong point counts", async () => {
   const { spec } = prepareDrawing({ kind: "line", start, end });
   const prefix = spec.slice(0, spec.lastIndexOf("."));
   for (const bad of ["v1...", "v1.x.0", prefix, spec + ".0", spec + "!", prefix + ".-1",
     prefix + "." + (SCALE * SCALE).toString(36), spec + "0".repeat(4096)]) {
     assert.throws(() => readDrawing(bad));
-    assert.equal(get(endpoint(bad)).status, 400);
+    assert.equal((await get(endpoint(bad))).status, 400);
   }
 });
