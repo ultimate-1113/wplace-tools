@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { generateRoad } from "../road.js";
 import { toPixelCenterURL, SCALE } from "../utils.js";
 import { prepareDrawing, readDrawing } from "../server/road-spec.js";
+import { sharedRoadFields } from "../design-settings.js";
 import { onRequestGet } from "../functions/api/road.js";
 import { onRequest } from "../functions/mcp.js";
 
@@ -37,6 +38,16 @@ for (const input of [
   test(input.kind + " renders the original pixels and bounds with compact and legacy links", async () => {
     const original = generateRoad(input);
     const { spec } = prepareDrawing(input);
+    const fields = sharedRoadFields(spec);
+    const restored = {};
+    for (const [key, value] of Object.entries(input)) {
+      const text = fields.get(key);
+      assert.notEqual(text, null);
+      restored[key] = key === "points" ? text.split("\n") : typeof value === "number" ? Number(text) : text;
+    }
+    const drawn = generateRoad(restored);
+    assert.deepEqual(drawn.image, original.image);
+    assert.deepEqual(drawn.bounds, original.bounds);
     for (const s of [spec, encodeURIComponent(JSON.stringify(input))]) {
       const response = get(endpoint(s));
       assert.equal(response.status, 200);
@@ -46,6 +57,24 @@ for (const input of [
     }
   });
 }
+
+test("legacy site links preserve their fields and malformed compact links are rejected", () => {
+  const old = new URLSearchParams({ kind: "polyline", points: start + "&name=道路\n" + end, width: "3" });
+  assert.deepEqual([...sharedRoadFields(old.toString())], [...old]);
+  assert.throws(() => sharedRoadFields("v1.bad.0"), /作図条件/);
+  for (const n of [0, 1, 129]) {
+    assert.throws(() => prepareDrawing({ kind: "polyline", points: Array(n).fill(start) }), /128/);
+  }
+});
+
+test("MCP plan links include the vertical leg and end at the requested cell", async () => {
+  const { structuredContent: plan } = await rpc("tools/call", {
+    name: "plan_polyline", arguments: { start: center, end: at(1, 1000), order: "b-first" },
+  });
+  assert.deepEqual(plan.errorPx, { dx: 0, dy: 0 });
+  assert.deepEqual(plan.slopes, { start: "垂直", end: "20" });
+  assert.deepEqual(plan.links, [center, at(0, 980), at(1, 1000)].map(url => url.replace("zoom=15", "zoom=18")));
+});
 
 test("128 annotated URLs fit a compact HTTP and MCP link without passing through metadata", async () => {
   const points = Array.from({ length: 128 }, (_, i) => at(i * 4, 0));

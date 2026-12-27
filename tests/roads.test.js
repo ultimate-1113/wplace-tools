@@ -143,6 +143,88 @@ test("arc crosses north, includes both diagonals and clips overlap", () => {
   ]);
 });
 
+test("subpixel arc keeps both rounded endpoints, road width and edges", () => {
+  const p = {
+    kind: "arc",
+    center,
+    radius: 20,
+    width: 5,
+    startAngle: 1,
+    endAngle: 2,
+  };
+  checkPixels(p, -2, -22, ["..++..", "..##..", "..##..", "..##..", "..++.."]);
+  checkPixels({ ...p, width: 4, edge: 2 }, -2, -22, [
+    "..++.",
+    "..++.",
+    "..++.",
+    "..++.",
+  ]);
+  checkPixels({ ...p, width: 3, startAngle: 89, endAngle: 89.99 }, 19, -1, [
+    "...",
+    "+#+",
+    "...",
+  ]);
+});
+
+test("thin arcs crossing north keep a missing start or end pixel", () => {
+  const p = { kind: "arc", center, radius: 20, width: 1, edge: 0, overlap: 0 };
+  checkPixels({ ...p, startAngle: 358, endAngle: 1 }, -1, -20, ["##"]);
+  checkPixels({ ...p, startAngle: 359, endAngle: 2 }, 0, -20, ["##"]);
+  checkPixels({ ...p, radius: 1.5, startAngle: 320, endAngle: 40 }, -1, -1, [
+    "###",
+  ]);
+});
+
+test("rounding does not turn tiny sweeps into circles or drop a two-pixel endpoint", () => {
+  const p = { kind: "arc", center, radius: 10, width: 1, edge: 0, overlap: 0 };
+  assert.deepEqual(
+    generateRoad({ ...p, startAngle: 1, endAngle: 1 - 1e-14 }).image,
+    generateRoad({ ...p, startAngle: 1, endAngle: 1 }).image,
+  );
+  for (const startAngle of [0, 1, 360])
+    checkPixels(
+      { ...p, startAngle, endAngle: (startAngle % 360) + 1e-14 },
+      0,
+      -10,
+      ["#"],
+    );
+  const twoPixels = 360 / (Math.PI * p.radius);
+  checkPixels({ ...p, startAngle: 1, endAngle: 1 + twoPixels }, 0, -10, ["###"]);
+  checkPixels({ ...p, startAngle: 1, endAngle: 1.01 + twoPixels }, 0, -10, [
+    ".##",
+  ]);
+});
+
+test("parallel arcs recover a missing inner or outer stroke independently", () => {
+  const p = {
+    kind: "arc",
+    center,
+    radius: 4,
+    width: 1,
+    edge: 0,
+    overlap: 0,
+    startAngle: 44,
+    endAngle: 46,
+  };
+  for (const spacing of [5, 6])
+    checkPixels({ ...p, spacing }, 1, -5, [
+      "....#",
+      ".....",
+      ".....",
+      ".....",
+      "#....",
+    ]);
+});
+
+test("a short arc with both endpoints already painted keeps its clipped edges", () => {
+  checkPixels(
+    { kind: "arc", center, radius: 20, width: 5, startAngle: 2, endAngle: 3 },
+    -1,
+    -22,
+    ["..+..", "..#..", "..#..", ".....", "....."],
+  );
+});
+
 test("short arc at maximum radius keeps the reflected pixels near 45 degrees", () => {
   const p = {
     kind: "arc",

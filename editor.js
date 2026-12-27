@@ -317,13 +317,17 @@ export function mountEditor(container, template, onChange) {
     urls.push(link.href);
     ui.parts.append(link);
   }
-  ui.mod.onchange = clearFiles;
+  ui.mod.onchange = ui.skipEmpty.onchange = clearFiles;
   ui.split.onclick = () => run("分割中…", async () => {
     clearFiles();
     const current = historyState.current.template;
     const files = await splitFiles(current, frame(), Number(ui.mod.value), signal,
-      (i, total) => status("分割中… " + i + " / " + total));
+      (i, total) => status("分割中… " + i + " / " + total), ui.skipEmpty.checked);
     signal.throwIfAborted();
+    if (!files.length) {
+      ui.parts.textContent = "すべて透明です";
+      return;
+    }
     for (const { name, bytes, tile, count } of files)
       download(name, new Blob([bytes], { type: "application/json" }), tile + " (" + format(count) + " px)");
     if (files.length > 1) {

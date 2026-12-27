@@ -81,6 +81,8 @@ form.addEventListener("change", refresh);
 form.addEventListener("invalid", () => clear(), true);
 form.addEventListener("reset", () => queueMicrotask(refresh));
 
+import("./design-settings.js").then(({ setupDesign }) => setupDesign(form, readRoadParams));
+
 form.onsubmit = (event) => {
   event.preventDefault();
   clear("作図中…");

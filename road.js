@@ -69,27 +69,31 @@ function circularPath(p, r, include) {
   const start =
     p.kind === "circle" ? 0 : number(p.startAngle, 0, 360, "開始角");
   const end = p.kind === "circle" ? 360 : number(p.endAngle, 0, 360, "終了角");
-  const sweep = (end - start + 360) % 360 || 360;
+  // Keep the clipping grid, but recover tiny sweeps lost when adding 360
+  // before treating coincident angles as a full turn.
+  const direct = end - (start % 360);
+  const sweep = (end - start + 360) % 360 || (direct > 0 ? direct : 360);
   const radians = (sweep * TAU) / 360;
-  const steps = Math.ceil(r * radians * 2);
+  const length = r * radians;
+  const steps = Math.max(1, Math.ceil(length * 2));
   if (steps > 2 * MAX_LENGTH) throw Error("半径を小さくしてください");
   // Between cardinal directions both coordinates are monotone. Use the
   // original sample grid, not the exact extrema, before rounding to pixels.
-  function sample(i) {
+  function sample(i, visit) {
     const angle = (start * TAU) / 360 + (radians * i) / steps;
-    include(
+    visit(
       Math.round(center.x + r * Math.sin(angle)),
       Math.round(center.y - r * Math.cos(angle)),
     );
   }
-  sample(0);
-  sample(steps);
+  sample(0, include);
+  sample(steps, include);
   for (let a = Math.ceil(start / 90) * 90; a < start + sweep; a += 90) {
     const i = ((a - start) * steps) / sweep;
-    sample(Math.floor(i));
-    sample(Math.ceil(i));
+    sample(Math.floor(i), include);
+    sample(Math.ceil(i), include);
   }
-  return { center, start, sweep, r };
+  return { center, start, sweep, r, length, steps, sample };
 }
 const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
   let n = i;
@@ -190,9 +194,10 @@ export function generateRoad(p) {
     throw Error("範囲を小さくするか、世界の端から離してください");
   const rows = new Uint8Array((w + 1) * h);
   // Reflect one octant to keep stair steps and both road edges symmetric.
-  function circularStroke({ center, start, sweep, r }) {
+  function circularStroke({ center, start, sweep, r, length, steps, sample }) {
     const cx = center.x - left,
       cy = center.y - top;
+    let painted = false;
     function plot(dx, dy, index) {
       const x = cx + dx,
         y = cy + dy;
@@ -202,6 +207,7 @@ export function generateRoad(p) {
         if (angle > sweep) return;
       }
       rows[y * (w + 1) + 1 + x] = index;
+      painted = true;
     }
     // u = min(|dx|, |dy|). Skip octant samples outside the image even
     // after reflection, but use the preceding sample for the first overlap.
@@ -236,6 +242,27 @@ export function generateRoad(p) {
         plot(-u, -t, index);
         plot(-t, -u, index);
       }
+    }
+    // Angle clipping can reject every pixel center, even on just one of
+    // two parallel arcs. Only then rebuild the full width from the samples.
+    if (!painted) {
+      function section(x, y) {
+        const stride =
+          Math.abs(x - center.x) > Math.abs(y - center.y) ? 1 : w + 1;
+        let pos = (y - top) * (w + 1) + 1 + x - left - half * stride;
+        for (let i = 0; i < width; i++, pos += stride) {
+          if (i >= edge && i < width - edge) rows[pos] = 1;
+          else rows[pos] ||= 2;
+        }
+      }
+      for (let i = 0; i <= steps; i++) sample(i, section);
+    } else if (length <= 2 + 1e-9) {
+      // Allow for angle roundoff at two pixels; never replace existing ink.
+      function endpoint(x, y) {
+        rows[(y - top) * (w + 1) + 1 + x - left] ||= width > 2 * edge ? 1 : 2;
+      }
+      sample(0, endpoint);
+      sample(steps, endpoint);
     }
   }
   function clothoidStroke(inset, index) {

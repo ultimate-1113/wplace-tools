@@ -46,16 +46,19 @@ export function fileStem(template) {
   return template.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 60) || "template";
 }
 
-export async function splitFiles(template, frame, mod, signal, progress) {
+export async function splitFiles(template, frame, mod, signal, progress, skipEmpty = false) {
   const rects = splitRects(frame, mod);
-  if (rects.length > 64) throw Error("一度の分割は 64 ファイルまでです。分割単位を大きくしてください。");
+  const tooMany = "一度の分割は 64 ファイルまでです。分割単位を大きくしてください。";
+  if (!skipEmpty && rects.length > 64) throw Error(tooMany);
   const files = [];
   let size = 0;
-  for (const rect of rects) {
+  for (const [index, rect] of rects.entries()) {
     signal.throwIfAborted();
-    progress(files.length + 1, rects.length);
+    progress(index + 1, rects.length);
     const part = crop(frame, rect);
     const stats = histogram(part);
+    if (skipEmpty && !stats.total) continue;
+    if (files.length >= 64) throw Error(tooMany);
     const tile = Math.floor(rect.x / mod) + "_" + Math.floor(rect.y / mod);
     const name = fileStem(template) + "_mod" + mod + "_" + tile;
     const next = await toTemplate(template, part, stats, name);

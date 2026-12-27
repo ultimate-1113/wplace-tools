@@ -39,7 +39,8 @@ function withLocations(params, points) {
 export function prepareDrawing(input) {
   const keys = fields(input.kind);
   const urls = keys ? keys.map(key => input[key]) : input.points;
-  if (!urls) throw Error("地点URLを2～128件指定してください");
+  if (!keys && (!Array.isArray(urls) || urls.length < 2 || urls.length > 128))
+    throw Error("地点URLを2～128件指定してください");
   const cells = urls.map((url, i) => {
     try {
       return point(url);

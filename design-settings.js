@@ -1,6 +1,21 @@
-export function setupDesign(form) {
+import { prepareDrawing, readDrawing } from "./server/road-spec.js";
+import { toPixelCenterURL } from "./utils.js";
+
+export function sharedRoadFields(spec) {
+  // Older site links contain URLSearchParams, not an HTTP/MCP JSON spec.
+  if (!spec.startsWith("v1.")) return new URLSearchParams(spec);
+  const params = readDrawing(spec);
+  const url = ({ x, y }) => toPixelCenterURL(x, y);
+  if (params.points) params.points = params.points.map(url).join("\n");
+  for (const key of ["center", "start", "intersection", "end"])
+    if (params[key]) params[key] = url(params[key]);
+  return new URLSearchParams(params);
+}
+
+export function setupDesign(form, readRoadParams) {
   const key = "rc:roadParams";
   const controls = [...form.querySelectorAll("input[name],textarea[name],select[name]")];
+  const message = document.getElementById("message");
   const panel = document.createElement("div");
   panel.className = "actions design-settings";
   const link = document.createElement("input");
@@ -31,24 +46,40 @@ export function setupDesign(form) {
   };
   share.onclick = () => {
     if (!form.reportValidity()) return;
-    link.value = location.origin + location.pathname + "#road=" + snapshot();
-    link.hidden = false;
-    link.select();
+    try {
+      const { spec } = prepareDrawing(readRoadParams());
+      link.value = location.origin + location.pathname + "#road=" + spec;
+      link.hidden = false;
+      link.select();
+    } catch (err) {
+      link.hidden = true;
+      message.textContent = err.message;
+    }
   };
   function restore() {
-    let saved = location.hash.startsWith("#road=") ? location.hash.slice(6) : "";
-    try { saved ||= localStorage.getItem(key); } catch { /* optional */ }
-    if (!saved) return;
-    const params = new URLSearchParams(saved);
-    if (!params.has("kind")) return;
-    form.reset();
-    for (const control of controls) {
-      if (!params.has(control.name)) continue;
-      const value = params.get(control.name);
-      if (control instanceof HTMLSelectElement &&
-          !Array.from(control.options).some(option => option.value === value)) continue;
-      control.value = value;
+    const shared = location.hash.startsWith("#road=");
+    const values = new Map();
+    try {
+      // Local drafts keep the exact input, including incomplete URLs.
+      const params = shared ? sharedRoadFields(location.hash.slice(6))
+        : new URLSearchParams(localStorage.getItem(key) || "");
+      if (!params.has("kind")) throw Error();
+      for (const control of controls) {
+        const value = params.get(control.name);
+        if (value === null) continue;
+        if (control instanceof HTMLSelectElement &&
+            !Array.from(control.options).some(option => option.value === value)) throw Error();
+        values.set(control, value);
+      }
+    } catch {
+      if (shared) {
+        link.hidden = true;
+        message.textContent = "作図条件を確認してください";
+      }
+      return;
     }
+    form.reset();
+    for (const [control, value] of values) control.value = value;
     form.dispatchEvent(new Event("change"));
     link.hidden = true;
   }

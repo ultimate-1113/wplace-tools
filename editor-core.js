@@ -297,6 +297,10 @@ export function gaps(frame, target = 0) {
   let count = 0;
   for (let i = 0; i < pixels.length; i++) {
     if (target ? pixels[i] === target : pixels[i]) continue;
+    // Every opposite pair has a painted pixel to the left or in the row above.
+    // Row wrap can only add candidates; isGap still checks the actual bounds.
+    const above = i - width;
+    if (above > 0 && !(pixels[i - 1] | pixels[above - 1] | pixels[above] | pixels[above + 1])) continue;
     if (isGap(frame, i % width, Math.floor(i / width), target)) {
       marks[i] = 1;
       count++;

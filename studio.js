@@ -1,8 +1,4 @@
 const road = document.getElementById("road");
-if (road) {
-  // The form module populates its color options and event handlers synchronously.
-  queueMicrotask(() => import("./design-settings.js").then(m => m.setupDesign(road)));
-}
 const output = document.getElementById("output");
 const panel = document.createElement("details");
 panel.className = "details studio";

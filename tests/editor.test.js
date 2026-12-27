@@ -9,7 +9,7 @@ import { importPng } from "../editor.js";
 import { readFrame, toTemplate } from "../editor-png.js";
 import { loadPublic, templateId, splitFiles } from "../editor-io.js";
 import {
-  beginStroke, boundsOf, checkSize, crop, differences, drawLine, gaps, histogram, history,
+  beginStroke, boundsOf, checkSize, crop, differences, drawLine, gaps, histogram, history, isGap,
   merge, offsetFor, rectOf, replaceColor, splitRects, strokeStats, transform, unevenEdges,
 } from "../editor-core.js";
 
@@ -200,6 +200,28 @@ test("diff covers removed cells outside the current image; gap checks distinguis
   assert.equal(gaps(image(2, [1, 1, 1, 0])).count, 0);
 });
 
+test("gaps matches isGap at every cell for all colors and a single color, including edges", () => {
+  const ink = 0xffffffff, other = 0x12345601;
+  for (const [width, height] of [[1, 5], [5, 1], [2, 4], [4, 2], [3, 3]]) {
+    const length = width * height;
+    for (let mask = 0; mask < 1 << length; mask++) {
+      for (const target of [0, ink]) {
+        const f = image(width, Array.from({ length }, (_, i) => {
+          if (mask & (1 << i)) return target || (i % 2 ? ink : other);
+          return target && i % 2 ? other : 0;
+        }));
+        const marks = new Uint8Array(length);
+        let count = 0;
+        for (let i = 0; i < length; i++) {
+          marks[i] = isGap(f, i % width, Math.floor(i / width), target);
+          count += marks[i];
+        }
+        assert.deepEqual(gaps(f, target), { marks, count });
+      }
+    }
+  }
+});
+
 test("undo/redo keeps snapshots bounded and drops the old branch on edit", () => {
   const entry = n => ({ frame: image(1, [n]), template: road });
   const h = history(entry(1));
@@ -313,6 +335,36 @@ test("mod1000 and mod4000 split both axes into parseable distinct overlays with 
   assert.equal(splitRects({ ...f, x: 1000, y: 999, width: 1000, height: 1 }, 1000).length, 1);
   assert.equal(splitRects({ ...f, x: 999, y: 999 }, 4000).length, 1);
   assert.throws(() => splitRects(f, 0));
+});
+
+test("split keeps empty parts by default and can skip them without dropping partial alpha", async () => {
+  const signal = new AbortController().signal;
+  for (const mod of [1000, 4000]) {
+    const f = image(3, [0, 0x12345601, 0, 255, 0, 0], 3999, 3999);
+    const all = await splitFiles(road, f, mod, signal, () => {});
+    assert.deepEqual(all.map(file => file.count), [0, 1, 1, 0]);
+    const progress = [];
+    const files = await splitFiles(road, f, mod, signal, (i, n) => progress.push([i, n]), true);
+    assert.deepEqual(progress, [[1, 4], [2, 4], [3, 4], [4, 4]]);
+    assert.deepEqual(files.map(file => file.name), [all[1].name, all[2].name]);
+    const rects = splitRects(f, mod);
+    for (const [i, file] of files.entries()) {
+      const part = parseTemplate(new TextDecoder().decode(file.bytes));
+      assert.deepEqual(await readFrame(part), crop(f, rects[i + 1]));
+    }
+    f.pixels.fill(0);
+    assert.deepEqual(await splitFiles(road, f, mod, signal, () => {}, true), []);
+  }
+});
+
+test("the split limit counts output files, not skipped rectangles", async () => {
+  const f = image(64001, new Uint32Array(64001), 1000, 1000);
+  const split = skip => splitFiles(road, f, 1000, new AbortController().signal, () => {}, skip);
+  f.pixels[64000] = 255;
+  await assert.rejects(split(false), /64/);
+  assert.equal((await split(true)).length, 1);
+  f.pixels.fill(255);
+  await assert.rejects(split(true), /64/);
 });
 
 test("only the validated 16-character ID is requested locally, without following redirects", async t => {
@@ -457,13 +509,16 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
   await page.setViewportSize({ width: 1024, height: 800 });
   await page.emulateMedia({ colorScheme: "light" });
   assert.ok(await fits());
+  async function mount(frame) {
+    await page.evaluate(async template => {
+      const { mountEditor } = await import("/editor.js");
+      window.cleanup = mountEditor(document.querySelector("#host"), template, next => window.changes.push(next));
+    }, await toTemplate(road, frame, histogram(frame)));
+    await ready();
+  }
   const thin = image(3000, new Uint32Array(3000 * 201));
   thin.pixels.fill(255, 3000 * 100, 3000 * 101);
-  await page.evaluate(async template => {
-    const { mountEditor } = await import("/editor.js");
-    window.cleanup = mountEditor(document.querySelector("#host"), template, next => window.changes.push(next));
-  }, await toTemplate(road, thin, histogram(thin)));
-  await ready();
+  await mount(thin);
   await page.waitForFunction(() => {
     const c = document.querySelector("canvas");
     const pixels = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
@@ -490,5 +545,49 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
   assert.equal(await changes(), 7);
   assert.equal(await page.locator("#host > *").count(), 0);
+
+  const parts = el("parts"), skip = el("skipEmpty");
+  async function split() {
+    await el("split").click();
+    await ready();
+  }
+  const sparse = image(2, [0, 1, 255, 0], 999, 999);
+  await mount(sparse);
+  await el("split").evaluate(button => { button.closest("details").open = true; });
+  assert.equal(await skip.isChecked(), false);
+  await split();
+  assert.equal(await parts.locator("a").count(), 4);
+  await skip.check();
+  assert.equal(await parts.innerText(), "");
+  await split();
+  assert.deepEqual(await parts.locator("a").allTextContents(), ["1_0 (1 px)", "0_1 (1 px)"]);
+  await parts.locator("button").click();
+  await ready();
+  async function download(link) {
+    const pending = page.waitForEvent("download");
+    await link.click();
+    return readFileSync(await (await pending).path());
+  }
+  const { unzipSync } = await import("fflate");
+  const zipped = unzipSync(await download(parts.locator('a[download$=".zip"]')));
+  assert.equal(Object.keys(zipped).length, 2);
+  for (const link of await parts.locator('a[download$=".wplace"]').all()) {
+    const name = await link.getAttribute("download");
+    assert.deepEqual(Buffer.from(zipped[name]), await download(link));
+  }
+  await el("mod").selectOption("4000");
+  await split();
+  assert.equal(await parts.locator("a").count(), 1);
+  assert.equal(await parts.locator("button").count(), 0);
+  sparse.pixels.fill(0);
+  await mount(sparse);
+  await el("split").evaluate(button => { button.closest("details").open = true; });
+  await skip.check();
+  await split();
+  assert.equal(await parts.innerText(), "すべて透明です");
+  assert.equal(await parts.locator("a, button").count(), 0);
+  await skip.uncheck();
+  assert.equal(await parts.innerText(), "");
+  await page.evaluate(() => window.cleanup());
   assert.deepEqual(errors, []);
 });

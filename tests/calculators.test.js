@@ -129,6 +129,42 @@ test("horizontal and vertical endpoints in the same row or column do not drift",
   assert.deepEqual(vertical.errorPx, { dx: 0, dy: 0 });
 });
 
+test("shallow and steep plans reach the target cell in either order and all directions", () => {
+  const start = { x: 1798150, y: 905259 };
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+    const at = (x, y) => ({ x: start.x + sx * x, y: start.y + sy * y });
+    const sign = sx === sy ? "" : "-";
+    for (const [dx, dy, ax, ay, a, b] of [
+      [1, 1000, 1, 20, sign + "20", "垂直"],
+      [1000, 1, 980, 0, "0", sign + "1/20"],
+      [40, 801, 40, 800, sign + "20", "垂直"],
+      [801, 40, 1, 0, "0", sign + "1/20"],
+      [27, 10, 21, 7, sign + "1/3", sign + "1/2"],
+    ]) for (const order of ["auto", "a-first", "b-first"]) {
+      const end = at(dx, dy), second = order === "b-first";
+      const plan = planPolylineWorld(start, end, undefined, { order });
+      assert.deepEqual(plan.plannedEnd, end);
+      assert.deepEqual(plan.bend, second ? at(dx - ax, dy - ay) : at(ax, ay));
+      assert.deepEqual(polylineSlopes(plan), second ? { start: b, end: a } : { start: a, end: b });
+      assert.deepEqual(plan.errorPx, { dx: 0, dy: 0 });
+      assert.equal(plan.Na + plan.Nb, dx);
+      assert.deepEqual(plan.bendLocal, toLocal(plan.bend.x, plan.bend.y, MOD_CHUNK));
+    }
+  }
+});
+
+test("an exact grid slope has no zero-length first or last leg", () => {
+  const start = { x: 10, y: 10 };
+  for (const [x, y] of [[11, 30], [30, 11], [90, 50], [11, 11]]) {
+    for (const order of ["a-first", "b-first"]) {
+      const plan = planPolylineWorld(start, { x, y }, undefined, { order });
+      assert.equal(plan.bend, null);
+      assert.deepEqual(plan.polylineWorld, [start, { x, y }]);
+      assert.equal(polylineSlopes(plan).end, null);
+    }
+  }
+});
+
 test("paint uses the difference of cells, not the rounded difference of raw coordinates", () => {
   const a = { worldX: 3999.99, worldY: 999.99 };
   const b = { worldX: 4002.01, worldY: 1000.01 };

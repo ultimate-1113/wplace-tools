@@ -1,9 +1,57 @@
 const el = id => document.getElementById(id);
 const catalog = el("catalog");
-const current = new URLSearchParams(location.search).get("id");
+const selectedId = () => new URLSearchParams(location.search).get("id");
+const current = selectedId();
+const nav = window.navigation;
 const pageSize = 12;
-let page = 0, pending, observer, timer, opened;
-const starts = [null];
+let page = 0, pending, observer, timer, scrollTimer, opened;
+let starts = [null];
+
+function saveView() {
+  if (selectedId() !== current) return;
+  // A pending search must not reuse cursors from the previous query.
+  const index = timer ? 0 : page;
+  const view = {
+    id: current, search: el("search").value, scope: el("scope").value,
+    officialOnly: el("officialOnly").checked, thumbnails: el("thumbnails").checked,
+    page: index, starts: starts.slice(0, index + 1), scrollTop: timer ? 0 : catalog.scrollTop,
+  };
+  try {
+    const entry = nav?.currentEntry;
+    if (entry) nav.updateCurrentEntry({ state: { ...entry.getState(), catalog: view } });
+    else history.replaceState({ ...history.state, catalog: view }, "");
+    return view;
+  } catch { /* Leave normal links usable if history writes are blocked. */ }
+}
+
+function select(event, id) {
+  remember(id);
+  if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey ||
+      event.shiftKey || event.altKey) return;
+  const view = saveView();
+  if (!view) return;
+  // Give each entry its own view, then let the normal page boot load the work.
+  if (id !== current) {
+    try {
+      history.pushState({ catalog: { ...view, id } }, "", event.currentTarget.href);
+    } catch { return; }
+  }
+  event.preventDefault();
+  location.reload();
+}
+
+catalog.onscroll = () => {
+  clearTimeout(scrollTimer);
+  scrollTimer = setTimeout(saveView, 300);
+};
+// Flush pending scroll before traversal. By pagehide the browser may have committed it.
+nav?.addEventListener("navigate", event => {
+  if (event.navigationType === "traverse") saveView();
+});
+window.addEventListener("pagehide", saveView);
+window.addEventListener("popstate", () => {
+  if (selectedId() !== current) location.reload();
+});
 
 function readList(key) {
   try {
@@ -32,7 +80,7 @@ function createRow(item, favorites) {
   row.className = "catalog-row";
   const link = document.createElement("a");
   link.href = "?id=" + item.id;
-  link.onclick = () => remember(item.id);
+  link.onclick = event => select(event, item.id);
   if (item.id === current) {
     link.setAttribute("aria-current", "page");
     remember(item.id);
@@ -109,10 +157,19 @@ function updateImages() {
 
 export function initCatalog(initial) {
   opened = initial;
-  loadCatalog();
+  const view = nav?.currentEntry?.getState()?.catalog ?? history.state?.catalog;
+  if (view?.id === current) {
+    el("search").value = view.search;
+    el("scope").value = view.scope;
+    el("officialOnly").checked = view.officialOnly;
+    el("thumbnails").checked = view.thumbnails;
+    starts = view.starts.slice();
+    page = view.page;
+    loadCatalog(page, view.scrollTop);
+  } else loadCatalog();
 }
 
-export async function loadCatalog(targetPage = page) {
+export async function loadCatalog(targetPage = page, scrollTop = 0) {
   pending?.abort();
   observer?.disconnect();
   pending = new AbortController();
@@ -147,12 +204,13 @@ export async function loadCatalog(targetPage = page) {
     const favorites = readList("favorites");
     const rows = items.slice(0, pageSize).map(item => createRow(item, favorites));
     catalog.replaceChildren(...(rows.length ? rows : ["登録されているテンプレートはありません。"]));
-    catalog.scrollTop = 0;
     updateImages();
+    catalog.scrollTop = scrollTop;
     el("prev").disabled = !page;
     el("next").disabled = !more;
     el("pageNo").value = page + 1;
     el("pager").hidden = !page && !more;
+    saveView();
   } catch {
     if (!signal.aborted) {
       catalog.textContent = "一覧を取得できません";
@@ -165,6 +223,7 @@ export async function loadCatalog(targetPage = page) {
 
 function reload() {
   clearTimeout(timer);
+  timer = undefined;
   page = 0;
   starts.length = 1;
   loadCatalog();
@@ -174,6 +233,9 @@ el("search").oninput = () => {
   timer = setTimeout(reload, 200);
 };
 el("scope").onchange = el("officialOnly").onchange = reload;
-el("thumbnails").onchange = updateImages;
+el("thumbnails").onchange = () => {
+  updateImages();
+  saveView();
+};
 el("prev").onclick = () => loadCatalog(page - 1);
 el("next").onclick = () => loadCatalog(page + 1);

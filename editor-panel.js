@@ -151,6 +151,7 @@ export function panel(container) {
           </select>
           <button type="button" data-id="split">分割する</button>
         </div>
+        <label><input type="checkbox" data-id="skipEmpty">完全透明の区画を除外</label>
         <div data-id="parts" class="we-parts"></div>
         <p>世界座標の境界ごとに .wplace を作成します。最大 64 個、合計 12 MB までです。</p>
       </details>

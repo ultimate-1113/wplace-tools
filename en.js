@@ -94,6 +94,7 @@ const labels = {
   "終点をwplaceで開く": "Open end on wplace",
   "始点側の傾き": "Starting slope",
   "終点側の傾き": "Ending slope",
+  "垂直": "Vertical",
 
   "地点1 URL": "Point 1 URL",
   "地点2 URL": "Point 2 URL",
@@ -147,6 +148,7 @@ const labels = {
   "作図する": "Draw",
   "作図条件の共有URL": "Road settings URL",
   "作図条件を共有": "Share road settings",
+  "作図条件を確認してください": "Check the road settings.",
   "入力をリセット": "Reset inputs",
   "作図中…": "Drawing…",
   "作図できませんでした": "Could not draw the road.",
@@ -258,6 +260,8 @@ const labels = {
   "PNG を保存": "Save PNG",
   "分割単位": "Split size",
   "分割する": "Split",
+  "完全透明の区画を除外": "Skip fully transparent sections",
+  "すべて透明です": "All sections are transparent.",
   "世界座標の境界ごとに .wplace を作成します。最大 64 個、合計 12 MB までです。":
     "Create a .wplace file for each world grid cell, up to 64 files and 12 MB in total.",
   "上限 4,194,304 画素・.wplace 1.5 MB。履歴は最大 32 操作（40 MiB）です。":
@@ -499,6 +503,7 @@ function translate(text, element) {
       return text.replace(/^([\d.]+) 人$/, (_, count) => count + (+count === 1 ? " painter" : " painters"));
     case "message":
       return text
+        .replace(/^(\d+)番目の地点: (.*)$/, (_, n, reason) => "Point " + n + ": " + (labels[reason] ?? reason))
         .replace(/^設置地点（中心）: \((\d+), (\d+)\)$/, "Placement (center): ($1, $2)")
         .replace(/^(\d+)番目と(\d+)番目の地点が同じ画素です$/, "Points $1 and $2 are on the same pixel.");
   }

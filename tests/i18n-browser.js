@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
+import { toPixelCenterURL } from "../utils.js";
+import { point as roadPoint } from "../road-geometry.js";
 
 const origin = "https://rc-tools.test/";
 const header = await readFile("layout/header.html", "utf8");
@@ -29,7 +31,7 @@ try {
     if (file === "analytics.js" || file === "pwa.js")
       return route.fulfill({ contentType: "text/javascript", body: "" });
     if (file === "en.js") englishRequests++;
-    if (!/^[\w-]+\.(js|html|css)$/.test(file)) return route.abort();
+    if (!/^(?:[\w-]+\.(js|html|css)|server\/(road-spec|encoding|http)\.js)$/.test(file)) return route.abort();
     if (file.endsWith(".html")) {
       const html = (await readFile(file, "utf8"))
         .replace(/<h1>.*?<\/h1>/, h => header.replace("{{heading}}", h))
@@ -149,6 +151,16 @@ try {
       await submit();
       assert.ok((await page.textContent("#debug")).includes("URL = " + url));
       assert.equal(await page.inputValue("#urlInput"), url);
+    } else if (name === "planPolyline") {
+      const target = toPixelCenterURL(1798151, 906259);
+      await page.fill("#startUrlInput", toPixelCenterURL(1798150, 905259));
+      await page.fill("#endUrlInput", target);
+      await submit();
+      assert.equal(await page.textContent("#slopeEnd"), "Vertical");
+      assert.deepEqual(roadPoint(await page.getAttribute("#endLink", "href")), { x: 1798151, y: 906259 });
+      await toggle("ja");
+      assert.equal(await page.textContent("#slopeEnd"), "垂直");
+      await toggle("en");
     } else if (name === "finishPaint") {
       await submit();
       assert.match(await page.textContent("#form-error"), /^Date 1:/);
