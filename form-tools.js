@@ -52,7 +52,9 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
   link.hidden = true;
   link.setAttribute("aria-label", "共有URL");
   const snapshot = draft => save(form.id, fields, draft);
+  const hasShareHash = () => location.hash.startsWith("#calc=");
   let calculated;
+  let activeShare;
 
   function button(label, onClick) {
     const btn = document.createElement("button");
@@ -85,10 +87,14 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
     }
   });
 
-  button("入力をクリア", () => {
+  function resetInputs() {
     form.reset();
     for (const field of fields) forget?.(field);
     invalidate();
+  }
+
+  button("入力をクリア", () => {
+    resetInputs();
     detachShare();
     try {
       localStorage.removeItem(key);
@@ -116,14 +122,14 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
   }
 
   function detachShare() {
-    if (location.hash.startsWith("#calc=")) {
+    activeShare = null;
+    if (hasShareHash()) {
       history.replaceState(history.state, "", location.pathname + location.search);
     }
   }
 
   function edit(event) {
     if (!fields.includes(event.target)) return;
-    forget?.(event.target);
     invalidate();
     detachShare();
     try {
@@ -131,6 +137,18 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
     } catch {
       status.textContent = "この端末では入力内容を保存できません。";
     }
+  }
+
+  function syncShare(extra) {
+    // Only replace a replayed calculation when a choice outside the fields changed.
+    if (!extra || activeShare?.hash !== location.hash) return;
+    const { params, lastRun } = activeShare;
+    if (params.get("run") !== "1" || fields.some(field => field.value !== params.get(field.id))) return;
+    if (Object.keys(extra).every(name => lastRun?.get(name) === calculated.get(name))) return;
+    const url = new URL(location.href);
+    url.hash = calculated;
+    history.replaceState(history.state, "", url.href);
+    activeShare = { hash: url.hash, params: calculated, lastRun: calculated };
   }
 
   function run(replay) {
@@ -148,6 +166,7 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
       calculated = snapshot();
       calculated.set("run", "1");
       for (const [name, value] of Object.entries(extra ?? {})) calculated.set(name, value);
+      if (!replay) syncShare(extra);
       result.hidden = false;
     } catch (err) {
       error.textContent = prefix + err.message;
@@ -158,7 +177,9 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
   }
 
   function restore() {
-    const shared = location.hash.startsWith("#calc=");
+    const shared = hasShareHash();
+    const wasShared = !!activeShare;
+    activeShare = null;
     let params;
     if (shared) {
       params = new URLSearchParams(location.hash.slice(1));
@@ -166,18 +187,18 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
       try {
         params = new URLSearchParams(localStorage.getItem(key) ?? "");
       } catch {
-        return;
+        params = null;
       }
     }
-    if (!load(form.id, fields, params)) {
-      if (shared) {
-        invalidate();
-        error.textContent = "共有URLの計算条件を復元できませんでした。";
-      }
+    if (!params || !load(form.id, fields, params)) {
+      if (wasShared) resetInputs();
+      else if (shared) invalidate();
+      if (shared) error.textContent = "共有URLの計算条件を復元できませんでした。";
       return;
     }
     if (shared && params.get("run") === "1") run(params);
     else invalidate();
+    if (shared) activeShare = { hash: location.hash, params, lastRun: calculated };
     if (!error.textContent) status.textContent = shared
       ? "共有URLから計算条件を復元しました。"
       : "この端末に保存した入力内容を復元しました。";
@@ -190,6 +211,8 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
     event.preventDefault();
     run();
   });
-  window.addEventListener("hashchange", restore);
+  window.addEventListener("hashchange", () => {
+    if (activeShare || hasShareHash()) restore();
+  });
   restore();
 }

@@ -111,10 +111,10 @@ function worker(script, storage, failure = {}) {
       handlers[name]({ waitUntil(promise) { result = promise; } });
       return result;
     },
-    request(path, mode = "navigate", method = "GET", headers = {}) {
+    request(path, mode = "navigate", method = "GET", headers = {}, destination = "") {
       let result;
       handlers.fetch({
-        request: { url: new URL(path, scope).href, mode, method, headers: new Headers(headers) },
+        request: { url: new URL(path, scope).href, mode, method, headers: new Headers(headers), destination },
         respondWith(promise) { result = promise; },
       });
       return result;
@@ -140,6 +140,58 @@ test("new HTML can use only verified waiting-worker assets while older tabs stay
   next.get(scope + file).body = "modified";
   await assert.rejects(active.request(file, "cors"), /Offline/);
   await assert.rejects(active.request("assets/notBuilt-12345678.js", "cors"), /Offline/);
+});
+
+test("an intermediate tab can still start its exact drawing worker after two updates", async t => {
+  await fixture(t);
+  const storage = new Map();
+  const old = await generate();
+  await worker(old, storage).lifecycle("install");
+  const content = "intermediate worker";
+  const digest = createHash("sha256").update(content).digest("base64url");
+  const file = "assets/road-worker-" + digest + "-TEST2026.js";
+  await writeFile("dist/" + file, content);
+  await worker(await generate(), storage).lifecycle("install");
+  const middle = [...storage.values()].at(-1);
+  await rm("dist/" + file);
+  await writeFile("dist/index.html", "third");
+  const waiting = worker(await generate(), storage);
+  await waiting.lifecycle("install");
+  const active = worker(old, storage, { waiting });
+  const start = () => active.request(file, "same-origin", "GET", {}, "worker");
+  assert.equal((await start()).body, content);
+  await assert.rejects(active.request(file, "cors"), /Offline/);
+  storage.set([...storage.keys()][0].replace(scope, scope + "other/"), new Map(middle));
+  middle.set(scope + file, { ...middle.get(scope + file), body: "modified" });
+  await assert.rejects(start(), /Offline/);
+});
+
+test("a superseded tab can load only the pinned bytes of lazy scripts and styles", async t => {
+  await fixture(t);
+  const storage = new Map();
+  const old = await generate();
+  await worker(old, storage).lifecycle("install");
+  const files = [["chunk", "js", "script"], ["editor", "css", "style"]].map(([name, ext, dest]) => {
+    const body = "intermediate " + name;
+    const hash = createHash("sha256").update(body).digest("base64url");
+    return { file: "assets/" + name + "-" + hash + "-TEST2026." + ext, dest, body };
+  });
+  for (const { file, body } of files) await writeFile("dist/" + file, body);
+  await worker(await generate(), storage).lifecycle("install");
+  const middle = [...storage.values()].at(-1);
+  for (const { file } of files) await rm("dist/" + file);
+  await writeFile("dist/index.html", "third");
+  const waiting = worker(await generate(), storage);
+  await waiting.lifecycle("install");
+  const active = worker(old, storage, { waiting });
+  for (const { file, body, dest } of files) {
+    const load = () => active.request(file, "cors", "GET", {}, dest);
+    assert.equal((await load()).body, body);
+    await assert.rejects(active.request(file, "cors", "GET", {}, "worker"), /Offline/);
+    assert.equal(active.request(file + "?token=secret", "cors", "GET", {}, dest), undefined);
+    middle.get(scope + file).body = "modified";
+    await assert.rejects(load(), /Offline/);
+  }
 });
 
 test("only the eight public shells, manifest, icon and hashed bundles are reusable", async (t) => {

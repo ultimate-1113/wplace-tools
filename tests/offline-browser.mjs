@@ -1,5 +1,6 @@
 // Run against local Pages after a build, or use --traffic for isolated HTTP measurements.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -122,10 +123,25 @@ async function measureTraffic() {
     assert.equal(first.length, new Set(first).size, "duplicate asset transfers");
     assert.deepEqual(html, []);
     assert.deepEqual(icon, ["icon.svg"]);
-    const bundle = (await readdir("dist/assets")).find(name => name.startsWith("road-worker-"));
-    const newer = "assets/road-worker-TEST2026.js";
-    await cp("dist/assets/" + bundle, "dist/" + newer);
-    assert.deepEqual(await update("worker update"), [newer]);
+    const middle = {};
+    for (const file of await readdir("dist/assets")) {
+      const match = /^(road-worker|chunk|editor)-([\w-]{43})-[A-Z0-9]{8}\.(js|css)$/.exec(file);
+      if (!match) continue;
+      const [, name, hash, ext] = match;
+      const source = await readFile("dist/assets/" + file, "utf8");
+      const digest = body => createHash("sha256").update(body).digest("base64url");
+      assert.equal(digest(source), hash, file);
+      const key = name === "chunk" ? /\bas (enableEnglish|countPainted|mountEditor)\b/.exec(source)?.[1] : name;
+      if (!key) continue;
+      const body = source + "\n/* intermediate build */";
+      middle[key] = "assets/" + name + "-" + digest(body) + "-TEST2026." + ext;
+      await writeFile("dist/" + middle[key], body);
+    }
+    assert.deepEqual(Object.keys(middle).sort(), ["countPainted", "editor", "enableEnglish", "mountEditor", "road-worker"]);
+    assert.deepEqual((await update("intermediate update")).sort(), Object.values(middle).sort());
+    for (const path of Object.values(middle)) await rm("dist/" + path);
+    await writeFile("dist/index.html", (await readFile("dist/index.html", "utf8")) + "<!-- third -->");
+    assert.deepEqual(await update("superseding update"), []);
     await page.context().setOffline(true);
     const result = await page.evaluate(path => new Promise((resolve, reject) => {
       const worker = new Worker(path, { type: "module" });
@@ -135,8 +151,23 @@ async function measureTraffic() {
         resolve(e.data);
       };
       worker.postMessage({ params: { kind: "circle", center: "https://wplace.live/?lat=0&lng=0", radius: 8 } });
-    }), newer);
+    }), middle["road-worker"]);
     assert.equal(result.template.image.width, 21);
+    const lazy = await page.evaluate(async ({ files, template }) => {
+      const style = document.createElement("link");
+      style.rel = "stylesheet";
+      style.href = files.editor;
+      await new Promise((resolve, reject) => {
+        style.onload = resolve;
+        style.onerror = () => reject(Error("Missing editor style"));
+        document.head.append(style);
+      });
+      const load = key => import(new URL(files[key], location.href).href);
+      const { countPainted } = await load("countPainted");
+      return [typeof (await load("enableEnglish")).enableEnglish, typeof (await load("mountEditor")).mountEditor,
+        style.sheet.cssRules.length > 0, await countPainted(template)];
+    }, { files: middle, template: result.template });
+    assert.deepEqual(lazy, ["function", "function", true, result.paintedPx]);
     await page.context().setOffline(false);
     await page.close();
     await checkOffline(origin, true);

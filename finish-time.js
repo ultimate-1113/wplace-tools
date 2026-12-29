@@ -94,6 +94,7 @@ export function calcFinishFromTwoPoints(dt1Val, rem1, dt2Val, rem2) {
   // 完成時刻: t2 時点の残り r2 を、推定速度で消化
   const minutesToFinish = r2 / ratePerMin;
   const finishDate = new Date(t2.getTime() + minutesToFinish * 60000);
+  if (!Number.isFinite(finishDate.getTime())) throw new Error("完成予定日が計算可能な範囲を超えています");
 
   // 人数換算（1人 100/42 paint/min）
   const onePersonRate = 100 / 42;

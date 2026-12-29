@@ -70,12 +70,17 @@ const status = document.createElement("span");
 status.setAttribute("role", "status");
 drafts.append(status, restore, remove);
 document.querySelector(".app-main .container").before(drafts);
-let knownDraft;
+let knownDraft, restoring, localWrites = 0;
 try {
   knownDraft = localStorage.getItem(key);
   drafts.hidden = !knownDraft;
 } catch { /* Local storage is optional. */ }
+function cancelRestore() {
+  restoring?.controller.abort();
+  restoring = undefined;
+}
 function changedElsewhere(text) {
+  if (restoring?.text !== text) cancelRestore();
   drafts.hidden = false;
   remove.disabled = true;
   status.textContent = text ? "別のタブで下書きが更新されました" : "別のタブで下書きが削除されました";
@@ -92,15 +97,30 @@ remove.onclick = () => {
     const text = localStorage.getItem(key);
     if (text !== knownDraft) return changedElsewhere(text);
     localStorage.removeItem(key);
+    localWrites++;
+    cancelRestore();
     knownDraft = null;
     drafts.hidden = true;
   } catch { status.textContent = "下書きを削除できません"; }
 };
 
-export function saveDraft(text) {
+export function draftSnapshot() {
+  try { return { text: localStorage.getItem(key), localWrites }; }
+  catch { return undefined; }
+}
+
+export function saveDraft(text, before) {
   drafts.hidden = false;
+  cancelRestore();
   try {
+    if (before) {
+      // A local save or deletion during the job is not a cross-tab conflict.
+      const expected = before.localWrites === localWrites ? before.text : knownDraft;
+      const current = localStorage.getItem(key);
+      if (current !== expected) return changedElsewhere(current);
+    }
     localStorage.setItem(key, text);
+    localWrites++;
     knownDraft = text;
     remove.disabled = false;
     status.textContent = "この端末に自動保存しました";
@@ -109,14 +129,27 @@ export function saveDraft(text) {
 
 export function onRestore(callback) {
   restore.onclick = async () => {
+    let request;
     try {
       const text = localStorage.getItem(key);
       if (!text) throw Error("下書きが見つかりません");
+      if (restoring?.text === text) return;
+      cancelRestore();
+      request = restoring = { text, controller: new AbortController() };
+      if (text !== knownDraft) remove.disabled = true;
+      const isCurrent = () => restoring === request && localStorage.getItem(key) === text;
+      const shown = await callback(text, isCurrent, request.controller.signal);
+      if (shown !== true || !isCurrent()) return;
       knownDraft = text;
       remove.disabled = false;
       status.textContent = "";
-      await callback(text);
       output.scrollIntoView({ block: "nearest" });
-    } catch (err) { status.textContent = err.message; }
+    } catch (err) {
+      if (!request || (restoring === request && draftSnapshot()?.text === request.text))
+        status.textContent = err.message;
+    } finally {
+      if (restoring === request) restoring = undefined;
+    }
   };
+  return cancelRestore;
 }

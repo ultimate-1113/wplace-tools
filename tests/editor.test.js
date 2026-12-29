@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { generateRoad } from "../road.js";
+import { palette } from "../palette.js";
 import { parseTemplate, LIMIT } from "../template.js";
 import { SCALE, toWplaceURL } from "../utils.js";
 import { importPng } from "../editor.js";
-import { readFrame, toTemplate } from "../editor-png.js";
+import { checkUploadPng, countPainted, readFrame, toTemplate } from "../editor-png.js";
 import { loadPublic, templateId, splitFiles } from "../editor-io.js";
 import {
   beginStroke, boundsOf, checkSize, crop, differences, drawLine, gaps, histogram, history, isGap,
@@ -158,6 +159,116 @@ function png(width, height, depth, type, interlaced, rows, extra = []) {
   ], "test.png");
 }
 
+function randomSamples() {
+  let seed = 1;
+  return () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+}
+
+test("a one-pixel edit of a staggered 1536px opaque 16-color PNG can retry at 8 bits", async () => {
+  const width = 1536, height = 1536, stride = width + 1;
+  const rows = Buffer.alloc(stride * height);
+  const colors = Buffer.from(Object.values(palette).slice(0, 16).map(c => c.slice(1)).join(""), "hex");
+  const random = randomSamples();
+  // A one-pixel shift preserves byte matches at depth 8, but not at depth 4.
+  for (let y = 0; y < height; y += 2) {
+    const start = y * stride + 1;
+    for (let x = 0; x < width; x++) {
+      rows[start + x] = rows[start + stride + (x + 1) % width] = random() >>> 28;
+    }
+  }
+  const template = await importPng(png(width, height, 8, 3, 0, rows, [chunk("PLTE", colors)]));
+  const frame = await readFrame(template);
+  const point = { x: 0, y: 0 };
+  assert.ok(drawLine(frame, point, point, 0x000000ff, "none"));
+  const stats = histogram(frame);
+  assert.equal(stats.colors.length, 16);
+  assert.equal(stats.total, width * height);
+  const output = await toTemplate(template, frame, stats);
+  assert.deepEqual([...bytes(output).subarray(24, 26)], [8, 3]);
+  assert.ok(Buffer.byteLength(JSON.stringify(output)) <= LIMIT);
+  assert.deepEqual(await readFrame(output), frame);
+});
+
+test("a 256-color vertical fade survives editing and chunk export without changing pixels", async () => {
+  const width = 4096, height = 1024, stride = width + 1;
+  const rows = Buffer.alloc(stride * height), random = randomSamples();
+  const palette = Buffer.alloc(3 * 256);
+  for (let i = 0; i < 256; i++) palette[3 * i] = i;
+  for (let x = 1; x <= width; x++) rows[x] = random() >>> 24;
+  for (let y = 1; y < height; y++) {
+    rows[y * stride] = 2;
+    for (let x = 1; x <= width; x++)
+      rows[y * stride + x] = Math.floor(rows[x] * (height - 1 - y) / (height - 1)) -
+        Math.floor(rows[x] * (height - y) / (height - 1));
+  }
+  const template = await importPng(png(width, height, 8, 3, 0, rows, [chunk("PLTE", palette)]));
+  const frame = await readFrame(template);
+  frame.pixels[0] = 255;
+  frame.x = frame.y = 4000;
+  const output = await toTemplate(template, frame, histogram(frame));
+  assert.deepEqual(await readFrame(output), frame);
+  const parts = await splitFiles(output, frame, 4000, new AbortController().signal, () => {});
+  assert.equal(parts.length, 2);
+  for (const [i, part] of parts.entries()) {
+    const saved = parseTemplate(new TextDecoder().decode(part.bytes));
+    assert.deepEqual(await readFrame(saved), crop(frame, splitRects(frame, 4000)[i]));
+  }
+});
+
+test("a vertical fade with unrelated columns fits after a one-pixel edit using Up", async () => {
+  const width = 2048, height = 2048, stride = width * 4 + 1;
+  const rows = Buffer.alloc(stride * height), random = randomSamples();
+  for (let x = 0; x < width; x++) rows.writeUInt32BE(((random() & 0xffffff00) | 255) >>> 0, 1 + x * 4);
+  for (let y = 1; y < height; y++) {
+    rows[y * stride] = 2;
+    for (let i = 1; i < stride; i++) {
+      if (i % 4 === 0) continue;
+      const value = rows[i];
+      rows[y * stride + i] = Math.floor(value * (height - 1 - y) / (height - 1)) -
+        Math.floor(value * (height - y) / (height - 1));
+    }
+  }
+  const template = await importPng(png(width, height, 8, 6, 0, rows));
+  const frame = await readFrame(template);
+  const point = { x: 0, y: 0 };
+  assert.ok(drawLine(frame, point, point, 0x000000ff, "none"));
+  const output = await toTemplate(template, frame, histogram(frame));
+  const data = bytes(output), idat = data.indexOf("IDAT");
+  const encoded = inflateSync(data.subarray(idat + 4, idat + 4 + data.readUInt32BE(idat - 4)));
+  assert.equal(encoded[stride], 2);
+  assert.ok(Buffer.byteLength(JSON.stringify(output)) <= LIMIT);
+  assert.deepEqual(await readFrame(output), frame);
+});
+
+test("over-budget compression stops before sending the entire raster", async t => {
+  const width = 1024, height = 1024;
+  const frame = { x: 0, y: 0, width, height, pixels: new Uint32Array(width * height).fill(255) };
+  // A pass-through compressor deterministically exceeds the budget on every attempt.
+  const attempts = [];
+  t.mock.method(globalThis, "CompressionStream", function () {
+    const attempt = { bytes: 0 };
+    attempts.push(attempt);
+    return new TransformStream({
+      transform(block, controller) {
+        attempt.bytes += block.byteLength;
+        controller.enqueue(block);
+      },
+    });
+  });
+  await assert.rejects(toTemplate(road, frame, undefined), /1.5 MB/);
+  assert.ok(attempts.length > 0);
+  for (const { bytes } of attempts) {
+    assert.ok(bytes > 0 && bytes < (width * 4 + 1) * height, "compressed " + bytes + " bytes");
+  }
+  // A single row may itself exceed the upload budget.
+  attempts.length = 0;
+  const wide = { x: 0, y: 0, width: 2000000, height: 1, pixels: new Uint32Array(2000000) };
+  for (let i = 0; i < wide.width; i++) wide.pixels[i] = (i % 256) * 256 + 255;
+  await assert.rejects(toTemplate(road, wide, histogram(wide)), /1.5 MB/);
+  assert.equal(attempts.length, 1);
+  assert.ok(attempts[0].bytes > 0 && attempts[0].bytes < wide.width + 1);
+});
+
 test("PNG import hands pixels to the first edit only, respecting placement and aborts", async t => {
   const inflate = t.mock.method(globalThis, "DecompressionStream");
   const template = await importPng(png(2, 1, 8, 0, 0, [0, 0, 255]));
@@ -170,6 +281,18 @@ test("PNG import hands pixels to the first edit only, respecting placement and a
   assert.deepEqual(working, expected);
   working.pixels[0] = 0;
   assert.deepEqual(await readFrame(placed), expected);
+  assert.equal(inflate.mock.callCount(), 2);
+});
+
+test("draft count hands pixels to the editor, never the difference baseline", async t => {
+  const inflate = t.mock.method(globalThis, "DecompressionStream");
+  const draft = structuredClone(official);
+  const total = await countPainted(draft);
+  const edited = await readFrame(draft);
+  assert.equal(inflate.mock.callCount(), 1);
+  assert.ok(total > 0 && total < edited.pixels.length);
+  edited.pixels.fill(0);
+  assert.equal(histogram(await readFrame(draft)).total, total);
   assert.equal(inflate.mock.callCount(), 2);
 });
 
@@ -221,13 +344,20 @@ test("Sub retry accounts for UTF-8 metadata and the exact Base64 size of the who
 });
 
 test("PNG filters, packed samples, transparency key, 16-bit and Adam7 scan order", async () => {
-  const pixels = async file => [...(await readFrame(await importPng(file))).pixels];
+  const pixels = async file => {
+    const template = await importPng(file);
+    await checkUploadPng(template.image);
+    return [...(await readFrame(template)).pixels];
+  };
   const rgba = v => v * 0x1010100 + 255;
   assert.deepEqual(await pixels(png(2, 5, 8, 0, 0, [
     0, 2, 4, 1, 3, 2, 2, 1, 1, 3, 3, 2, 4, 1, 1,
   ])), [2, 4, 3, 5, 4, 6, 5, 7, 6, 8].map(rgba));
   assert.deepEqual(await pixels(png(3, 1, 1, 0, 0, [0, 0b10100000],
     [chunk("tRNS", [0, 0])])), [0xffffffff, 0, 0xffffffff]);
+  // Padding bits are not palette indices; Up reconstructs the next packed byte.
+  assert.deepEqual(await pixels(png(3, 2, 2, 3, 0, [0, 0b00011011, 2, 0],
+    [chunk("PLTE", [0,0,0, 1,1,1, 2,2,2])])), [0, 1, 2, 0, 1, 2].map(rgba));
   assert.deepEqual(await pixels(png(1, 1, 16, 4, 0, [0, 255, 255, 128, 0])), [0xffffff80]);
   assert.deepEqual(await pixels(png(2, 1, 16, 4, 0, [0, 0, 0, 0, 1, 0, 0, 255, 254])), [1, 254]);
   assert.deepEqual(await pixels(png(3, 3, 8, 0, 1, [
@@ -389,6 +519,43 @@ test("stroke rollback, palette deltas, flips, merges and full snapshots share re
   assert.equal(h.canRedo, false);
 });
 
+test("undoing a move after a snapshot stroke cannot resurrect the painted buffer", () => {
+  const frame = image(32, new Array(32).fill(0));
+  const entry = frame => ({ frame, template: road });
+  const h = history(entry(frame));
+  const moved = { ...frame, x: frame.x + 100 };
+  h.push(entry(moved));
+  const stroke = beginStroke(moved, 255);
+  stroke.draw({ x: 0, y: 0 }, { x: 31, y: 0 });
+  const patch = stroke.finish();
+  assert.ok(patch.snapshot);
+  h.push(entry(moved), patch);
+  for (let i = 0; i < 2; i++) {
+    h.undo();
+    assert.equal(h.current.frame.x, moved.x);
+    assert.ok(h.current.frame.pixels.every(p => !p));
+    h.undo();
+    assert.equal(h.current.frame.x, frame.x);
+    assert.ok(h.current.frame.pixels.every(p => !p));
+    h.redo();
+    assert.ok(h.current.frame.pixels.every(p => !p));
+    h.redo();
+    assert.equal(h.current.frame.x, moved.x);
+    assert.ok(h.current.frame.pixels.every(p => p === 255));
+  }
+});
+
+test("32 placement edits share one large buffer without evicting earlier positions", () => {
+  const frame = { width: 2005, height: 2005, x: 0, y: 0, pixels: new Uint32Array(2005 * 2005) };
+  const h = history({ frame, template: road });
+  for (let x = 1; x <= 32; x++) h.push({ frame: { ...frame, x }, template: road });
+  for (let x = 31; x >= 0; x--) {
+    h.undo();
+    assert.equal(h.current.frame.x, x);
+    assert.equal(h.current.frame.pixels, frame.pixels);
+  }
+});
+
 test("32 single-cell edits on a large image reuse one pixel buffer within the history budget", () => {
   const pixels = new Uint32Array(2005 * 2005);
   const frame = { width: 2005, height: 2005, x: 0, y: 0, pixels };
@@ -508,7 +675,7 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
       return route.fulfill({ json: official });
     }
     if (pathname === "/fflate.js") return route.fulfill({ path: "node_modules/fflate/esm/browser.js" });
-    if (/^\/(editor(-[a-z]+)?|palette|template|utils)\.js$|^\/(tools|style|studio|editor)\.css$/.test(pathname))
+    if (/^\/(editor(-[a-z]+)?|palette|template|utils|world)\.js$|^\/(tools|style|studio|editor)\.css$/.test(pathname))
       return route.fulfill({ path: pathname.slice(1) });
     return route.abort();
   });
@@ -642,6 +809,15 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
   assert.equal(await changes(), 7);
   assert.equal(await page.locator("#host > *").count(), 0);
+
+  const photo = image(4097, Array.from({ length: 4097 }, (_, i) => i * 256 + 255));
+  await mount(photo);
+  await el("next").evaluate(button => { button.closest("details").open = true; });
+  await el("next").click();
+  assert.ok(await el("prev").isEnabled());
+  photo.x++;
+  assert.ok(await page.evaluate(next => window.cleanup.move(next), await toTemplate(road, photo, histogram(photo))));
+  assert.ok(await el("prev").isEnabled(), "placement retains the current palette and page");
 
   const parts = el("parts"), skip = el("skipEmpty");
   async function split() {

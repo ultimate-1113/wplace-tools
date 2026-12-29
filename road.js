@@ -1,5 +1,5 @@
 import { zlibSync } from "fflate";
-import { worldToLatLng, SCALE } from "./utils.js";
+import { worldToLatLng, SCALE } from "./world.js";
 import { palette } from "./palette.js";
 import { MAX_LENGTH, TAU, number, point, spiral } from "./road-geometry.js";
 import { route } from "./road-paths.js";
@@ -11,10 +11,34 @@ function lineSteps(a, b) {
   if (steps > 2 * MAX_LENGTH) throw Error("作図区間を短くしてください");
   return steps;
 }
-function transition(params, r, include) {
+
+// Keep one crossing per integer column (row for a steep tangent). Rounding
+// every subpixel sample would turn a diagonal into alternating axis steps.
+function crossingSampler(draw, entryVertical) {
+  let x, y;
+  return (u, v) => {
+    if (x === undefined) draw(u, v, entryVertical);
+    else {
+      const dx = u - x, dy = v - y;
+      const vertical = Math.abs(dy) > Math.abs(dx);
+      const a = vertical ? y : x, b = vertical ? v : u;
+      const t = Math.ceil(Math.min(a, b));
+      if (a !== b && t <= Math.max(a, b)) {
+        const f = (t - a) / (b - a);
+        draw(x + f * dx + 1e-9, y + f * dy + 1e-9, vertical);
+      }
+    }
+    x = u;
+    y = v;
+  };
+}
+
+function transition(params, r, include, width, overlap) {
   const [a, p, b] = [params.start, params.intersection, params.end].map(point);
-  const incoming = Math.atan2(p.y - a.y, p.x - a.x),
-    outgoing = Math.atan2(b.y - p.y, b.x - p.x);
+  const dx = p.x - a.x, dy = p.y - a.y, ux = b.x - p.x, uy = b.y - p.y;
+  const entryVertical = Math.abs(dy) > Math.abs(dx);
+  const exitVertical = Math.abs(uy) > Math.abs(ux);
+  const incoming = Math.atan2(dy, dx), outgoing = Math.atan2(uy, ux);
   const turn = Math.atan2(
     Math.sin(outgoing - incoming),
     Math.cos(outgoing - incoming),
@@ -35,11 +59,16 @@ function transition(params, r, include) {
   };
   const entrySteps = lineSteps(a, start),
     exitSteps = lineSteps(end, b);
-  // A rounded staircase can reverse the apparent major axis for one row.
-  // Keep the tangent's axis alongside each distinct pixel.
-  const cells = new Int32Array(3 * (entrySteps + steps + exitSteps + 2));
+  // Across a diagonal, switching between horizontal and vertical sections
+  // leaves a wedge on the outside. Sweep the connected centreline instead.
+  // Keep the original section caps where the curve doubles back on an axis.
+  const sweep = entryVertical !== exitVertical && dx * ux >= 0 && dy * uy >= 0;
+  const stroke = sweep ? createStroke(include, overlap, width) : null;
+  const draw = sweep ? crossingSampler(stroke.begin(0, width % 2 === 0), entryVertical) : null;
+  const cells = sweep ? null : new Int32Array(3 * (entrySteps + steps + exitSteps + 2));
   let used = 0;
   function add(px, py, vertical) {
+    if (draw) return draw(px, py);
     const x = Math.round(px),
       y = Math.round(py);
     if (used && cells[used - 3] === x && cells[used - 2] === y) return;
@@ -50,14 +79,16 @@ function transition(params, r, include) {
   }
   function line(from, to, count, vertical) {
     add(from.x, from.y, vertical);
-    for (let i = 1; i <= count; i++)
+    for (let i = 1; i < count; i++)
       add(
         from.x + ((to.x - from.x) * i) / count,
         from.y + ((to.y - from.y) * i) / count,
         vertical,
       );
+    // Interpolation can stop a fraction short of the final integer crossing.
+    if (count) add(to.x, to.y, vertical);
   }
-  line(a, start, entrySteps, Math.abs(p.y - a.y) > Math.abs(p.x - a.x));
+  line(a, start, entrySteps, entryVertical);
   for (let i = 0; i < steps; i++) {
     const heading = incoming + Math.sign(turn) * headingAt((i * total) / steps);
     add(
@@ -66,8 +97,8 @@ function transition(params, r, include) {
       Math.abs(Math.sin(heading)) > Math.SQRT1_2,
     );
   }
-  line(end, b, exitSteps, Math.abs(b.y - p.y) > Math.abs(b.x - p.x));
-  return cells.subarray(0, used);
+  line(end, b, exitSteps, exitVertical);
+  return { stroke, cells: cells?.subarray(0, used) };
 }
 function circularPath(p, r, include) {
   const center = point(p.center);
@@ -192,7 +223,7 @@ export function generateRoadWithStats(p) {
     right = Math.max(right, x + width - 1 - half);
     bottom = Math.max(bottom, y + width - 1 - half);
   }
-  let cells, stroke, circles;
+  let cells, stroke, circles, finishJunction;
   if (p.kind === "circle" || p.kind === "arc") {
     const r = number(p.radius, 1, MAX_LENGTH, "半径");
     if (r - offset < 1 || r + offset > MAX_LENGTH)
@@ -200,15 +231,23 @@ export function generateRoadWithStats(p) {
     circles = (offset ? [r - offset, r + offset] : [r]).map((radius) =>
       circularPath(p, radius, include),
     );
+    const outer = circles.at(-1);
+    if (width === 1 && outer.sweep === 360) {
+      // Reflection rounds the radius before applying its sign. A sampled
+      // bound one pixel short of that axis opens a gap in a thin ring.
+      const axis = Math.round(outer.r);
+      include(outer.center.x - axis, outer.center.y - axis);
+      include(outer.center.x + axis, outer.center.y + axis);
+    }
   } else if (p.kind === "clothoid" && !offset) {
-    cells = transition(p, number(p.radius, 1, MAX_LENGTH, "半径"), include);
+    ({ cells, stroke } = transition(p, number(p.radius, 1, MAX_LENGTH, "半径"), include, width, overlap));
   } else {
     stroke = createStroke(include, overlap, width);
     if (["line", "polyline", "clothoid"].includes(p.kind)) {
       route(p, offset, stroke.begin);
     } else if (["roundabout", "cloverleaf", "trumpet"].includes(p.kind)) {
       if (spacing) throw Error("ジャンクションに並行間隔は指定できません");
-      junction(p, width, stroke.begin);
+      finishJunction = junction(p, width, stroke.begin);
     } else throw Error("図形を指定してください");
   }
   const w = right - left + 1,
@@ -320,6 +359,7 @@ export function generateRoadWithStats(p) {
     for (const circle of circles) circularStroke(circle);
   } else if (stroke) {
     stroke.paint(rows, w, h, left, top, edge);
+    finishJunction?.(rows, w, h, left, top, edge);
   } else {
     // At bends the interior of one cross-section can cover another's edge.
     if (edge) clothoidStroke(0, 2);

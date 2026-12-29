@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   SCALE, ORIGIN, MOD_CHUNK, MOD_TILE,
   parseWplaceURL, llzToWorldPixel, toLocal, toWplaceURL, toPixelCenterURL,
-  worldToLatLng, summarizePointDetailed, summarizeMap, wplaceUrlToRoadUrls,
+  worldToLatLng, summarizePointDetailed, summarizeMap, wplaceUrlToRoadUrls, roadUrlToWplaceUrl,
   planPolylineWorld, polylineSlopes, buildDebugText, paintAmount, pixelDistance,
 } from "../utils.js";
 import { calcFinishFromTwoPoints, readIntLike, formatDateTimeYMDHM } from "../finish-time.js";
@@ -40,6 +40,24 @@ test("projection and general URLs preserve raw coordinates and map origin", () =
     const p = point(url);
     near(p.worldX % 1, ORIGIN.worldX % 1);
     near(p.worldY % 1, ORIGIN.worldY % 1);
+  }
+});
+
+test("map display uses the cell while reverse projection retains subpixel position", () => {
+  const roadColumns = url => wplaceUrlToRoadUrls(url).map(u => Math.floor(point(u).worldX));
+  for (const [lng, columns] of [
+    [0.10815, [1809871]], [0.1082, [1809872]], [70, [1811164, 1804508]],
+    [-180, [1806542]], [180, [1806542]],
+  ]) {
+    const url = "https://wplace.live/?lat=0&lng=" + lng;
+    if (lng === 0.10815 || lng === 0.1082) {
+      assert.equal(Math.floor(point(url).worldX), 1024615);
+      assert.equal(summarizeMap(point(url)), "(1.999, 0.000)");
+    }
+    assert.deepEqual(roadColumns(url), columns);
+    for (const road of wplaceUrlToRoadUrls(url)) {
+      assert.deepEqual(roadColumns(roadUrlToWplaceUrl(road)), columns);
+    }
   }
 });
 
@@ -234,12 +252,22 @@ function clocks(dt1, dt2) {
   }));
 }
 
+test("finish predictions reject invalid dates beyond the Date limit, including reversed inputs", () => {
+  const first = new Date("2026-01-01T00:00Z");
+  const valid = calcFinishFromTwoPoints(first, 1000001, new Date("2026-04-10T00:00Z"), 1000000);
+  assert.ok(Number.isFinite(+valid.finishDate));
+  const last = new Date("2026-04-11T00:00Z");
+  assert.throws(() => calcFinishFromTwoPoints(first, 1000001, last, 1000000), /完成予定日.*範囲/);
+  assert.throws(() => calcFinishFromTwoPoints(last, 1000000, first, 1000001), /完成予定日.*範囲/);
+});
+
 function setZone(t, zone) {
   const previous = process.env.TZ;
+  const original = Intl.DateTimeFormat().resolvedOptions().timeZone;
   process.env.TZ = zone;
   t.after(() => {
+    process.env.TZ = previous ?? original;
     if (previous === undefined) delete process.env.TZ;
-    else process.env.TZ = previous;
   });
 }
 
@@ -279,6 +307,24 @@ test("repeated fall-back hour still distinguishes both instants on replay and re
   const legacy = new URLSearchParams({ calc: "finish-form", dt1: fields[0].value, dt2: fields[0].value });
   assert.ok(finishConditions.load("finish-form", fields, legacy));
   assert.equal(+dateTimeValue(fields[1]), +early);
+});
+
+test("fall-back edits handle half-hour transitions without forcing an invalid offset", t => {
+  setZone(t, "UTC");
+  const params = finishConditions.save("finish-form", clocks("2026-04-04T14:45", "2026-04-04T15:15"));
+  process.env.TZ = "Australia/Lord_Howe";
+  const fields = clocks("", "");
+  assert.ok(finishConditions.load("finish-form", fields, params));
+  for (const field of fields) field.value = "2026-04-05T01:46";
+  assert.equal(dateTimeValue(fields[0]).toISOString(), "2026-04-04T14:46:00.000Z");
+  assert.equal(dateTimeValue(fields[1]).toISOString(), "2026-04-04T15:16:00.000Z");
+  fields[1].value = "2026-04-05T01:10";
+  assert.equal(dateTimeValue(fields[1]).toISOString(), "2026-04-04T14:10:00.000Z");
+  fields[1].value = "2026-10-04T02:15";
+  assert.throws(() => dateTimeValue(fields[1]), /存在しない時刻/);
+  fields[1].value = "2026-04-05T01:45";
+  finishConditions.forget(fields[1]);
+  assert.equal(dateTimeValue(fields[1]).toISOString(), "2026-04-04T14:45:00.000Z");
 });
 
 test("invalid instant metadata never partially replaces an existing draft", () => {

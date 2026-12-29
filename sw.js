@@ -55,7 +55,7 @@ async function download(url, integrity, cache) {
 async function verified(url, integrity, name, expected) {
   const response = await caches.match(url, { cacheName: name });
   if (!response) return;
-  // Cache Storage is writable by the page. Only a worker's compiled digest is trusted.
+  // Cache Storage is writable by the page. Never take the digest from the cache.
   validate(url, response, expected);
   const hash = await crypto.subtle.digest("SHA-256", await response.clone().arrayBuffer());
   if ("sha256-" + btoa(String.fromCharCode(...new Uint8Array(hash))) === integrity)
@@ -135,6 +135,19 @@ async function updatedAsset(worker, url, extension) {
   }
 }
 
+async function pinnedAsset(url, digest, type) {
+  // The open tab's compiled URL pins the bytes even after another update replaces
+  // its waiting worker. Search only our own versions and only for this exact file.
+  const integrity = "sha256-" + digest.replaceAll("-", "+").replaceAll("_", "/") + "=";
+  for (const name of (await caches.keys()).reverse()) {
+    if (!isVersionCache(name) || name === cacheName) continue;
+    try {
+      const response = await verified(url, integrity, name, type);
+      if (response) return response;
+    } catch { /* Ignore an invalid or evicted version. */ }
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET" || request.headers.has("Range") || request.headers.has("Authorization"))
@@ -150,9 +163,16 @@ self.addEventListener("fetch", (event) => {
   } else if (assets.has(url.href)) {
     key = url.href;
   } else if (self.registration.waiting && url.href.startsWith(scope)) {
-    const match = /^assets\/(?:[\w-]+\/)*[\w-][\w.-]*-[A-Z0-9]{8}\.(?:m?(js)|(css))$/.exec(url.href.slice(scope.length));
-    if (match) event.respondWith(updatedAsset(self.registration.waiting, url.href, match[1] || match[2])
-      .then(response => response || fetch(request)));
+    const path = url.href.slice(scope.length);
+    const match = /^assets\/(?:[\w-]+\/)*[\w-][\w.-]*-[A-Z0-9]{8}\.(?:m?(js)|(css))$/.exec(path);
+    if (!match) return;
+    const extension = match[1] || match[2];
+    const pinned = /^assets\/(road-worker|chunk|editor)-([\w-]{43})-[A-Z0-9]{8}\.(js|css)$/.exec(path);
+    const expected = pinned && ({ "road-worker": "worker", chunk: "script", editor: "style" })[pinned[1]];
+    const cached = pinned && request.destination === expected && (extension === "css") === (expected === "style")
+      ? pinnedAsset(url.href, pinned[2], mediaTypes[extension]).catch(() => undefined)
+      : updatedAsset(self.registration.waiting, url.href, extension);
+    event.respondWith(cached.then(response => response || fetch(request)));
     return;
   }
   if (!key) return;

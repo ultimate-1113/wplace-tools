@@ -41,6 +41,8 @@ export function junction(p, width, begin) {
       arcTo(path(i * quarter), r, r, r, -quarter, 3 * quarter);
       arcTo(path(i * quarter), bypass, bypass, bypass, Math.PI, quarter);
     }
+    return (rows, w, h, left, top, edge) =>
+      sealMerges(rows, w, h, center.x - left, center.y - top, rotation, r, width, edge, bypass);
   } else if (p.kind === "trumpet") {
     // Through road, stem, two direct ramps, one loop and its return ramp.
     const span = 4 * r;
@@ -56,7 +58,64 @@ export function junction(p, width, begin) {
       draw(-span + 3 * r * t, -2 * r * t * t * (3 - 2 * t));
     }
     arcTo(draw, -r, -r, r, -quarter, quarter);
+    return (rows, w, h, left, top, edge) =>
+      sealMerges(rows, w, h, center.x - left, center.y - top, rotation, r, width, edge);
   } else {
     throw Error("図形を指定してください");
+  }
+}
+
+// Separately rounded ramps can separate and rejoin for a few pixels.
+// Look only along the arms, never in the tight loops of a compact junction.
+function sealMerges(rows, w, h, cx, cy, angle, r, width, edge, bypass = 0) {
+  if (r <= width) return;
+  const c = Math.cos(angle), s = Math.sin(angle), stride = w + 1;
+  function onMerge(x, y) {
+    const u = (x - cx) * c + (y - cy) * s;
+    const v = (y - cy) * c - (x - cx) * s;
+    if (bypass) {
+      // Only isolated pixels near both the outer bypass and a main road,
+      // well beyond the inner loops, are unambiguous cloverleaf gaps.
+      const along = Math.max(Math.abs(u), Math.abs(v));
+      const across = Math.min(Math.abs(u), Math.abs(v));
+      return along > 2 * r + width + 1 && along < bypass && across <= width &&
+        Math.abs(Math.hypot(bypass - along, bypass - across) - bypass) <= width;
+    }
+    return Math.abs(u) > r && Math.abs(v) <= width || v > r && Math.abs(u) <= width;
+  }
+  const pending = new Int32Array(bypass ? 1 : width);
+  // Only bound the search origins. A gap reaching past the merge area
+  // must still be able to escape into the rest of the image.
+  const reach = Math.ceil(bypass || 4 * r) + 2 * width + 2;
+  const right = Math.min(w - 2, cx + reach), bottom = Math.min(h - 2, cy + reach);
+  for (let y = Math.max(1, cy - reach); y <= bottom; y++) {
+    for (let x = Math.max(1, cx - reach); x <= right; x++) {
+      const i = y * stride + x + 1;
+      // Only the first pixel of a possible enclosed gap needs a search.
+      if (rows[i] || !rows[i - 1] || !rows[i - stride]) continue;
+      if (!onMerge(x, y)) continue;
+
+      // Restore the temporary marks if any part of the gap leaves the arm,
+      // opens to the outside or belongs to a larger space.
+      let count = 1, fill = edge ? 2 : 1;
+      pending[0] = i;
+      rows[i] = 3;
+      search: for (let j = 0; j < count; j++) {
+        const p = pending[j];
+        for (let dy = -stride; dy <= stride; dy += stride) {
+          for (let k = p + dy - 1; k <= p + dy + 1; k++) {
+            if (rows[k]) continue;
+            if (k < i || count === pending.length || k % stride === 1 || k % stride === w ||
+                k >= (h - 1) * stride || !onMerge(k % stride - 1, Math.floor(k / stride))) {
+              fill = 0;
+              break search;
+            }
+            pending[count++] = k;
+            rows[k] = 3;
+          }
+        }
+      }
+      for (let j = 0; j < count; j++) rows[pending[j]] = fill;
+    }
   }
 }

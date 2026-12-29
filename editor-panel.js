@@ -207,6 +207,7 @@ export function colorPanel(ui) {
   ui.next.onclick = () => { page++; showPage(); };
   let custom;
   return {
+    get stats() { return stats; },
     get source() { return source; },
     pick(c) {
       if (c) {
@@ -220,6 +221,7 @@ export function colorPanel(ui) {
       showPage();
     },
     update(next) {
+      if (stats === next) return;
       stats = next;
       if (!stats.colors.includes(source)) source = stats.colors[0];
       page = 0;

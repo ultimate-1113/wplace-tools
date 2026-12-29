@@ -1,6 +1,7 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { worldPixelFromURL, toPixelCenterURL, SLOPE_SET, planPolylineWorld, polylineSlopes, buildDebugText } from './utils.js';
+import { worldPixelFromURL, toPixelCenterURL } from './world.js';
+import { SLOPE_SET, planPolylineWorld, polylineSlopes, buildDebugText } from './polyline.js';
 const form = document.getElementById('plan-form');
 
 setupCalculator(form, 'URLの解析または計算でエラー: ', () => {

@@ -38,24 +38,87 @@ function picture(params) {
   }
 
   // A filter byte separates consecutive rows, so +/-1 cannot wrap around.
-  function components(roadOnly = false) {
+  function componentSizes(roadOnly = false, diagonal = false) {
     const pending = rows.map((v) => roadOnly ? Number(v === 1) : v);
-    let count = 0;
+    const sizes = [];
     for (let i = 0; i < pending.length; i++) {
       if (!pending[i]) continue;
-      count++;
+      let size = 0;
       const stack = [i];
       while (stack.length) {
         const p = stack.pop();
         if (!pending[p]) continue;
         pending[p] = 0;
+        size++;
         stack.push(p - 1, p + 1, p - stride, p + stride);
+        if (diagonal) stack.push(p - stride - 1, p - stride + 1, p + stride - 1, p + stride + 1);
+      }
+      sizes.push(size);
+    }
+    return sizes;
+  }
+  const components = (roadOnly) => componentSizes(roadOnly).length;
+  return { pixel, components, componentSizes, bounds, rows, image };
+}
+
+// Trace the background with four neighbours for thin rings, eight for ramps.
+function enclosedSpaces({ rows, image: { width, height } }, diagonal = true) {
+  const stride = width + 1;
+  const seen = Buffer.from(rows);
+  const sizes = [];
+  const steps = [-1, 1, -stride, stride];
+  if (diagonal) steps.push(-stride - 1, -stride + 1, stride - 1, stride + 1);
+  for (let i = 0; i < seen.length; i++) {
+    if (seen[i] || i % stride === 0) continue;
+    const stack = [i];
+    seen[i] = 1;
+    let enclosed = true, size = 0;
+    while (stack.length) {
+      const j = stack.pop();
+      size++;
+      const x = j % stride;
+      if (x === 1 || x === width || j < stride || j >= (height - 1) * stride)
+        enclosed = false;
+      for (const step of steps) {
+        const k = j + step;
+        if (seen[k] !== 0 || k % stride === 0) continue;
+        seen[k] = 1;
+        stack.push(k);
       }
     }
-    return count;
+    if (enclosed) sizes.push(size);
   }
-  return { pixel, components, bounds, rows, image };
+  return sizes.sort((a, b) => a - b);
 }
+
+test("thin full turns close at every axis, including half-integer parallel radii", () => {
+  for (const [radius, spacing] of [[50.5, 0], [8.501, 0], [50, 3], [50.4999, 0], [201.5001, 0]]) {
+    for (const overlap of [0, 1]) {
+      const p = { kind: "circle", center, radius, spacing, overlap, ...thin };
+      const ring = picture(p);
+      const r = Math.round(radius + spacing / 2);
+      assert.equal(ring.image.width, 2 * r + 1);
+      assert.equal(ring.image.height, 2 * r + 1);
+      assert.equal(ring.componentSizes(false, true).length, spacing ? 2 : 1);
+      assert.equal(enclosedSpaces(ring, false).length, spacing ? 2 : 1);
+      for (const d of [-r, r]) {
+        assert.equal(ring.pixel(d, 0), 1);
+        assert.equal(ring.pixel(0, d), 1);
+      }
+      const arc = generateRoad({ ...p, kind: "arc", startAngle: 17, endAngle: 17 });
+      assert.deepEqual(arc.image, ring.image);
+      assert.deepEqual(arc.bounds, ring.bounds);
+    }
+  }
+});
+
+test("parallel circles retain centre spacing even when the overlapping borders touch", () => {
+  for (const overlap of [0, 1]) {
+    const ring = picture({ kind: "circle", center, radius: 50, width: 6, spacing: 7, edge: 1, overlap });
+    assert.equal(ring.components(), overlap ? 1 : 2);
+    assert.equal(ring.components(true), 2);
+  }
+});
 
 test("point copies validated world pixels and still floors URL coordinates", () => {
   for (const p of [{ x: 0, y: SCALE - 1 }, { x: SCALE - 1, y: 0 }]) {
@@ -229,6 +292,117 @@ test("parallel paths follow the normals on straights and around corners", () => 
   }
 });
 
+test("short parallel bends keep the gap through both endpoints in either direction", () => {
+  const params = {
+    kind: "polyline", width: 6, spacing: 7, edge: 1, radius: 50, length: 20,
+  };
+  const contacts = [];
+  for (const corner of ["arc", "clothoid"]) {
+    for (const overlap of [0, 1]) {
+      for (let x = 5; x <= 24; x++) {
+        for (let y = -6; y <= 3; y++) {
+          const points = [at(-10, 10), center, at(x, y)];
+          const p = { ...params, corner, overlap, points };
+          const label = `${corner}, overlap=${overlap}, end=(${x},${y})`;
+          const { image, bounds, components, pixel } = picture(p);
+          const reverse = generateRoad({ ...p, points: [...points].reverse() });
+          assert.deepEqual(reverse.bounds, bounds, label);
+          assert.deepEqual(reverse.image, image, label);
+          assert.equal(components(true), 2, label);
+          if (components() !== 2) contacts.push(label);
+          if (x === 9 && y === -1) {
+            assert.equal(pixel(x, y), 0, label);
+            assert.equal(pixel(x, y - 1), 2, label);
+            assert.equal(pixel(x, y + 1), 2, label);
+            // The tangent ends on column 9. Only the two-pixel cap extends past it.
+            assert.equal(pixel(11, 3), 2, label);
+            assert.equal(pixel(12, 3), 0, label);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual(contacts, []);
+});
+
+test("parallel arcs interpolate only straight tangents when changing major axis", () => {
+  const points = [at(-39, -12), center, at(12, -25)];
+  for (const overlap of [0, 1]) {
+    const p = { kind: "polyline", corner: "arc", radius: 50, width: 7, spacing: 8, overlap, points };
+    const forward = picture(p);
+    const reverse = picture({ ...p, points: [...points].reverse() });
+    assert.equal(forward.components(), 2);
+    assert.deepEqual(reverse.bounds, forward.bounds);
+    assert.deepEqual(reverse.rows, forward.rows);
+  }
+});
+
+test("tight parallel arcs paint a one-point inner path without bridging the gap", () => {
+  for (const [width, u, v, h, y, inner, outer] of [
+    [5, 2, 4, 7, -8, 13, [83, 93]],
+    [4, 2, 3, 5, -6, 8, [50, 55]],
+  ]) {
+    const points = [at(-u, -h), center, at(v, -h)];
+    for (const overlap of [0, 1]) {
+      const p = { kind: "polyline", corner: "arc", points, radius: 50, width,
+        spacing: width + 1, edge: 1, overlap };
+      const { componentSizes, pixel, image, bounds } = picture(p);
+      assert.deepEqual(componentSizes(), [inner, outer[overlap]]);
+      assert.equal(pixel(1, y), 1);
+      assert.equal(pixel(1, y - Math.floor((width - 1) / 2)), 2);
+      assert.equal(pixel(1 - Math.floor(width / 2), y), 2);
+      assert.equal(pixel(1 + Math.floor((width - 1) / 2), y), 2);
+      assert.equal(pixel(-width, 1 - h), 1);
+      assert.equal(pixel(2 * v - 1, 1 - h), 1);
+      const reverse = generateRoad({ ...p, points: [...points].reverse() });
+      assert.deepEqual(reverse.image, image);
+      assert.deepEqual(reverse.bounds, bounds);
+    }
+  }
+});
+
+test("parallel bends changing outer side keep every pixel on reversal", () => {
+  const points = [at(-21, -26), at(-10, -24), center, at(5, -21)];
+  for (const overlap of [0, 1]) {
+    const p = { kind: "polyline", corner: "arc", points, radius: 15, width: 10,
+      spacing: 12, edge: 1, overlap };
+    const forward = picture(p);
+    const reverse = picture({ ...p, points: [...points].reverse() });
+    assert.equal(forward.components(), 2);
+    assert.deepEqual(reverse.bounds, forward.bounds);
+    assert.deepEqual(reverse.rows, forward.rows);
+  }
+});
+
+test("steep parallel curves preserve the gap on the long exit tangent", () => {
+  const points = [at(5, 33), center, at(4, -34)];
+  const p = {
+    kind: "polyline", corner: "arc", points, radius: 45, width: 6, spacing: 7, edge: 0, overlap: 1,
+  };
+  const forward = picture(p);
+  assert.equal(forward.components(), 2);
+  assert.deepEqual(forward.image, picture({ ...p, points: [...points].reverse() }).image);
+});
+
+test("parallel strokes include the last integer row or column up to tangency", () => {
+  for (const [corner, width, radius, a, b] of [
+    ["arc", 4, 25, [2, -15], [-3, 24]],
+    ["clothoid", 2, 25, [47, 6], [-32, 6]],
+    ["arc", 2, 71, [-29, 4], [9, 20]],
+    ["clothoid", 10, 71, [2, -27], [-2, 28]],
+    ["arc", 4, 33, [-43, -5], [60, 7]],
+    ["clothoid", 4, 63, [11, 13], [-34, 4]],
+  ]) {
+    const points = [at(...a), center, at(...b)];
+    const p = {
+      kind: "polyline", points, corner, radius, length: 8, width, spacing: width + 1, edge: 0, overlap: 1,
+    };
+    const forward = picture(p);
+    assert.equal(forward.components(), 2, `${corner} from ${a} to ${b}`);
+    assert.deepEqual(forward.image, picture({ ...p, points: [...points].reverse() }).image);
+  }
+});
+
 test("roundabout has an open centre, adjustable arms and clockwise rotation", () => {
   const p = { kind: "roundabout", center, radius: 20, armLength: 12, width: 3 };
   const ring = picture(p);
@@ -263,6 +437,40 @@ test("rotation moves only the arms of a roundabout", () => {
   }
 });
 
+test("clothoids reach the exact final row or column at tile and world boundaries", () => {
+  for (const last of [1000, 0, 1, 999, 1001, 4000, origin, SCALE - 1]) {
+    for (const swap of [false, true]) {
+      const pt = (x, y) => swap ? { x: y, y: x } : { x, y };
+      const first = last + (last > origin ? -731 : 731);
+      const a = pt(first, origin + 8), b = pt(last, origin);
+      for (const [start, end] of [[a, b], [b, a]]) {
+        const { pixel, image } = picture({
+          kind: "clothoid", start, intersection: pt(first, origin), end, radius: 3, length: 2, ...thin,
+        });
+        assert.equal(swap ? image.height : image.width, 732);
+        for (const { x, y } of [a, b]) assert.equal(pixel(x - origin, y - origin), 1);
+      }
+    }
+  }
+});
+
+test("clothoids use the steep tangent for diagonal steps of even widths", () => {
+  for (const sign of [1, -1]) for (const width of [6, 5]) for (const overlap of [1, 0]) {
+    const p = { kind: "clothoid", start: at(-40, 0), intersection: center, end: at(30, sign * 40),
+      radius: 10, length: 2, width, edge: 1, overlap };
+    const { pixel, image } = picture(p);
+    for (let y = 18; y <= 30; y++) {
+      const section = Array.from({ length: 32 }, (_, x) => pixel(x, y * sign)).join("");
+      assert.match(section, new RegExp(`^0*21{${width - 2},${width - 2 + overlap}}20*$`), `y=${y * sign}`);
+      if (width === 6 && y === 20) assert.equal(section.replaceAll("0", "").length, width + overlap);
+    }
+    assert.deepEqual(generateRoad({ ...p, start: p.end, end: p.start }).image, image);
+  }
+  const p = { kind: "clothoid", start: at(-40, -2), intersection: center, end: at(34, 40),
+    radius: 10, length: 0.5, width: 6, edge: 1 };
+  assert.deepEqual(generateRoad(p).image, generateRoad({ ...p, start: p.end, end: p.start }).image);
+});
+
 test("a single clothoid keeps its full width and both edges along sloping tangents", () => {
   const p = {
     kind: "clothoid", start: at(-200, 50), intersection: center, end: at(50, 200),
@@ -278,6 +486,40 @@ test("a single clothoid keeps its full width and both edges along sloping tangen
         assert.match(section.join(""), /^0*21{3,4}20*$/, `tangent at ${i}`);
       }
     }
+  }
+});
+
+test("a single clothoid crossing 45 degrees keeps both edges and reverses exactly", () => {
+  for (const sign of [-1, 1]) {
+    for (const overlap of [0, 1]) {
+      const p = {
+        kind: "clothoid", start: at(-30, -29 * sign), intersection: center,
+        end: at(29, 30 * sign), radius: 100, length: 2, width: 6, edge: 1, overlap,
+      };
+      const { image, bounds, pixel } = picture(p);
+      for (let x = -2; x <= 2; x++) {
+        const section = Array.from({ length: 17 }, (_, i) => pixel(x, i - 8)).join("");
+        assert.match(section, overlap ? /^0*21111120*$/ : /^0*2111120*$/, `column ${x}`);
+      }
+      const reverse = generateRoad({ ...p, start: p.end, end: p.start });
+      assert.deepEqual(reverse.bounds, bounds);
+      assert.deepEqual(reverse.image, image);
+    }
+  }
+});
+
+test("a broad shallow clothoid does not duplicate edge pixels along a diagonal", () => {
+  for (const overlap of [0, 1]) {
+    const p = {
+      kind: "clothoid", start: at(-200, -199), intersection: center, end: at(199, 200),
+      radius: 10000, length: 10, width: 12, edge: 1, overlap,
+    };
+    const { pixel, image } = picture(p);
+    for (let x = -2; x <= 2; x++) {
+      const section = Array.from({ length: 31 }, (_, i) => pixel(x, i - 15)).join("");
+      assert.equal(section.replace(/^0+|0+$/g, ""), "2" + "1".repeat(10 + overlap) + "2");
+    }
+    assert.deepEqual(image, picture({ ...p, start: p.end, end: p.start }).image);
   }
 });
 
@@ -299,6 +541,61 @@ test("cloverleaf and trumpet ramps join the main roads without crossing borders"
   const rotated = picture({ ...p, kind: "trumpet", rotation: 90 });
   assert.equal(rotated.image.width, trumpet.image.height);
   assert.equal(rotated.pixel(-63, 0), 1);
+});
+
+test("even a single transparent pixel can be an intended trumpet loop", () => {
+  const { pixel } = picture({
+    kind: "trumpet", center, radius: 4, armLength: 50, width: 5, edge: 1, overlap: 1, rotation: 2,
+  });
+  for (const x of [-3, 3]) {
+    assert.equal(pixel(x, 3), 0);
+    for (const dx of [-1, 0, 1]) for (const dy of [-1, 0, 1])
+      if (dx || dy) assert.notEqual(pixel(x + dx, 3 + dy), 0);
+  }
+});
+
+test("compact trumpet loops are not sealed from an adjacent arm", () => {
+  for (const rotation of [97, 98, 99, 96, 100]) {
+    const result = picture({ kind: "trumpet", center, radius: 3, width: 2, edge: 0, armLength: 50, rotation });
+    assert.equal(enclosedSpaces(result).length, 4, `rotation ${rotation}`);
+    if (rotation === 97) assert.equal(result.rows.filter(Boolean).length, 493);
+  }
+});
+
+test("rotated cloverleaf seals isolated bypass pixels without changing the eight loops", () => {
+  const result = picture({ kind: "cloverleaf", center, radius: 25, width: 5, edge: 1,
+    armLength: 50, rotation: 30 });
+  for (const [x, y] of [[63, -104], [-104, -63], [105, 63], [-63, 105]])
+    assert.equal(result.pixel(x, y), 2);
+  assert.deepEqual(enclosedSpaces(result), [1700, 1708, 1711, 1718, 2312, 2337, 2353, 2378]);
+  assert.equal(result.rows.filter(Boolean).length, 9966);
+  const straight = picture({ kind: "cloverleaf", center, radius: 25, width: 5, edge: 1,
+    armLength: 50, rotation: 0 });
+  assert.deepEqual(enclosedSpaces(straight), [1704, 1704, 1710, 1710, 2325, 2325, 2352, 2352]);
+  assert.equal(straight.rows.filter(Boolean).length, 10015);
+});
+
+test("long rotated trumpet arms keep their caps and original painted area", () => {
+  const { image, rows, pixel } = picture({ kind: "trumpet", center, radius: 12, width: 5,
+    armLength: 1350, rotation: 45 });
+  assert.deepEqual([image.width, image.height], [1983, 1983]);
+  assert.equal(rows.filter(Boolean).length, 18837);
+  for (const [x, y] of [[-989, -989], [989, 989], [-989, 989]]) assert.equal(pixel(x, y), 1);
+  assert.equal(pixel(989, -989), 0);
+});
+
+test("rotated trumpet merges leave only the four intended enclosed spaces", () => {
+  for (const rotation of [0, 2, 15, 29, 30, 90]) {
+    const result = picture({
+      kind: "trumpet", center, radius: 50, armLength: 50, width: 5, edge: 1, overlap: 1, rotation,
+    });
+    assert.equal(enclosedSpaces(result).length, 4, `rotation ${rotation}`);
+    assert.equal(result.components(true), 1);
+    if (rotation === 2) {
+      assert.equal(result.rows.filter(Boolean).length, 8664);
+      for (let x = -155; x <= -153; x++) assert.equal(result.pixel(x, -3), 2);
+    }
+  }
 });
 
 test("reject invalid points, spacing, junction dimensions and oversized output", () => {

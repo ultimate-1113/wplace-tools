@@ -1,11 +1,11 @@
 import "./menu.js";
 import { palette } from "./palette.js";
 import { show, message, invalidate } from "./template-view.js";
-import { onRestore } from "./studio.js";
+import { draftSnapshot, onRestore, saveDraft } from "./studio.js";
 const form = document.getElementById("road");
 const submit = form.querySelector('button[type="submit"]');
 const output = document.getElementById("output");
-let active, validated, revision = 0;
+let active, validated;
 
 for (const [name, selected] of [
   ["color", "Yellow"],
@@ -65,7 +65,7 @@ function stop() {
 }
 
 function clear(status = "") {
-  revision++;
+  cancelRestore();
   validated = undefined;
   stop();
   invalidate();
@@ -81,14 +81,19 @@ function refresh() {
 fields();
 form.addEventListener("input", refresh);
 form.addEventListener("change", refresh);
-form.addEventListener("invalid", () => clear(), true);
-form.addEventListener("reset", () => queueMicrotask(refresh));
 
-onRestore(async text => {
+const cancelRestore = onRestore(async (text, isCurrent, signal) => {
   stop();
-  const token = ++revision;
-  const { parseTemplate } = await import("./template.js");
-  if (token === revision) show(text, parseTemplate(text));
+  message("");
+  const [{ parseTemplate }, { countPainted }] = await Promise.all([
+    import("./template.js"), import("./editor-png.js"),
+  ]);
+  if (!isCurrent()) return false;
+  const template = parseTemplate(text);
+  const paintedPx = await countPainted(template, signal);
+  if (!isCurrent()) return false;
+  show(text, template, true, paintedPx);
+  return true;
 });
 
 // Validation runs off the main thread and never replaces an edited preview.
@@ -97,6 +102,7 @@ function generate(params, validationOnly) {
   if (validationOnly && signature === validated) return true;
   if (active) return active.done;
   if (!validationOnly) clear();
+  const before = validationOnly ? undefined : draftSnapshot();
   message("作図中…");
   submit.disabled = true;
   const failed = "作図できませんでした。ページを再読み込みしてください。";
@@ -117,6 +123,7 @@ function generate(params, validationOnly) {
         try {
           if (!validationOnly) {
             show(data.text, data.template, true, data.paintedPx);
+            saveDraft(data.text, before);
             if (matchMedia("(max-width: 54rem)").matches)
               output.scrollIntoView({ block: "nearest" });
           }
@@ -135,8 +142,24 @@ function generate(params, validationOnly) {
   });
   return job.done;
 }
-import("./design-settings.js").then(({ setupDesign }) =>
-  setupDesign(form, readRoadParams, params => generate(params, true), revision !== 0));
+// Until the settings module arrives, retain only explicit edits, not the
+// placeholder defaults. An empty shape means the initially opened settings.
+const earlyEdits = new Map();
+let earlyKind = "";
+function remember({ target }) {
+  if (target === form.elements.kind) earlyKind = target.value;
+  const edits = earlyEdits.get(earlyKind) || new Map();
+  earlyEdits.delete(earlyKind);
+  earlyEdits.set(earlyKind, edits);
+  if (target !== form.elements.kind) edits.set(target, target.value);
+}
+form.addEventListener("input", remember);
+import("./design-settings.js").then(({ setupDesign }) => {
+  form.removeEventListener("input", remember);
+  setupDesign(form, readRoadParams, params => generate(params, true), fields, earlyEdits);
+  earlyEdits.clear();
+  form.addEventListener("reset", () => queueMicrotask(refresh));
+});
 
 form.onsubmit = (event) => {
   event.preventDefault();

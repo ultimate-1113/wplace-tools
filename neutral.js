@@ -1,4 +1,4 @@
-import { SCALE, worldToLatLng } from "./utils.js";
+import { SCALE, worldToLatLng } from "./world.js";
 import { parseTemplate } from "./template.js";
 import { contentUUID } from "./template-id.js";
 

@@ -323,6 +323,9 @@ const labels = {
   "2地点が日付変更線(±180°)を跨いでいる可能性があります。\nOK: 日付変更線を跨ぐ（短い方）\nキャンセル: 跨がない（長い方）":
     "The route may cross the International Date Line (±180°).\nOK: Cross it (shorter route)\nCancel: Do not cross it (longer route)",
   "日付変更線を跨ぐか指定してください": "Specify whether to cross the International Date Line.",
+  "「計算する」を押して日付変更線の経路を選び直してください":
+    "Click Calculate to choose the route across the International Date Line again.",
+  "完成予定日が計算可能な範囲を超えています": "The estimated finish date is outside the supported range.",
   "日付が未入力、または形式が不正です": "The date is missing or invalid.",
   "存在しない日付です": "This date does not exist.",
   "存在しない時刻です": "This local time does not exist.",

@@ -1,6 +1,6 @@
 import { LIMIT, parseTemplate } from "./template.js";
-import { SCALE } from "./utils.js";
-import { boundsOf, cachedColorIndex, checkSize, rectOf, sameRect } from "./editor-core.js";
+import { SCALE } from "./world.js";
+import { MAX_PIXELS, boundsOf, cachedColorIndex, checkSize, rectOf, sameRect } from "./editor-core.js";
 
 const prefix = "data:image/png;base64,";
 const signature = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
@@ -44,44 +44,100 @@ function chunk(name, bytes) {
   return result;
 }
 
-function indexedRows({ width, height, pixels }, ids, depth) {
+const blockSize = 64 * 1024;
+
+function* indexedRows({ width, height, pixels }, ids, depth, up = false) {
   const stride = 1 + Math.ceil(width * depth / 8);
-  const rows = new Uint8Array(stride * height);
+  const size = stride * height;
   // Transparent pixels, when present, always have index zero.
   const index = cachedColorIndex(color => ids.get(color));
   let last = 0, id = 0;
-  for (let y = 0, i = 0; y < height; y++) {
-    const row = y * stride + 1, start = i, end = start + width;
-    while (i < end) {
-      const color = pixels[i++];
-      if (!color) continue;
-      if (color !== last) {
-        last = color;
-        id = index(color);
+  for (let offset = 0, i = 0; offset < size; offset += blockSize) {
+    const rows = new Uint8Array(Math.min(blockSize, size - offset));
+    let pos = 0;
+    while (pos < rows.length) {
+      // A block can start partway through a row. Only real row starts need a filter byte.
+      if ((offset + pos) % stride === 0) rows[pos++] = up ? 2 : 0;
+      const count = Math.min(width - i % width, (rows.length - pos) * (8 / depth));
+      const start = i, end = i + count;
+      if (up) {
+        // At eight bits each byte is a palette index, including across blocks.
+        for (; i < end; i++)
+          rows[pos++] = index(pixels[i]) - (i >= width ? index(pixels[i - width]) : 0);
+        continue;
       }
-      const bit = (i - start - 1) * depth;
-      rows[row + (bit >>> 3)] |= id << (8 - depth - (bit & 7));
+      while (i < end) {
+        const color = pixels[i++];
+        if (!color) continue;
+        if (color !== last) {
+          last = color;
+          id = index(color);
+        }
+        const bit = (i - start - 1) * depth;
+        rows[pos + (bit >>> 3)] |= id << (8 - depth - (bit & 7));
+      }
+      pos += Math.ceil(count * depth / 8);
     }
+    yield rows;
   }
-  return rows;
 }
 
-async function deflate(rows, limit) {
-  const stream = new CompressionStream("deflate");
-  const writer = stream.writable.getWriter();
-  const [buffer] = await Promise.all([
-    new Response(stream.readable).arrayBuffer(), writer.write(rows), writer.close(),
-  ]);
-  return buffer.byteLength <= limit ? new Uint8Array(buffer) : null;
+function* rgbaRows({ width, pixels }, filter) {
+  // Use original pixels for Sub/Up, including across block boundaries.
+  const batch = blockSize / 4;
+  for (let start = 0; start < pixels.length; start += batch) {
+    const count = Math.min(batch, pixels.length - start);
+    const rows = new Uint8Array(count * 4 + Math.ceil(count / width));
+    const view = new DataView(rows.buffer);
+    let pos = 0;
+    for (let i = start; i < start + count; i++) {
+      const first = i % width === 0;
+      if (first) rows[pos++] = filter;
+      const pixel = pixels[i];
+      const prev = filter === 1 && !first ? pixels[i - 1] : filter === 2 && i >= width ? pixels[i - width] : 0;
+      if (!prev) view.setUint32(pos, pixel);
+      else {
+        rows[pos] = (pixel >>> 24) - (prev >>> 24);
+        rows[pos + 1] = (pixel >>> 16) - (prev >>> 16);
+        rows[pos + 2] = (pixel >>> 8) - (prev >>> 8);
+        rows[pos + 3] = pixel - prev;
+      }
+      pos += 4;
+    }
+    yield rows.subarray(0, pos);
+  }
 }
 
-function subFilter(rows, width) {
-  const stride = width * 4 + 1;
-  for (let start = 0; start < rows.length; start += stride) {
-    rows[start] = 1;
-    // Work backwards so the left RGBA sample is still unfiltered.
-    for (let i = start + stride - 1; i > start + 4; i--) rows[i] -= rows[i - 4];
+async function deflate(blocks, limit) {
+  if (limit <= 0) return null;
+  const input = new ReadableStream({
+    pull(controller) {
+      const { value, done } = blocks.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+  });
+  const reader = input.pipeThrough(new CompressionStream("deflate")).getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
   }
+  if (chunks.length === 1) return chunks[0];
+  const result = new Uint8Array(size);
+  let pos = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return result;
 }
 
 // Avoid Canvas's premultiplied-alpha round trip, even for nearly invisible colors.
@@ -97,9 +153,10 @@ async function encode(frame, stats, maxBytes) {
   view.setUint32(4, height);
   header.set([depth, indexed ? 3 : 6], 8);
   const parts = [signature, chunk("IHDR", header)];
-  let rows;
+  let ids;
   if (indexed) {
-    const rgb = [], alpha = [], ids = new Map();
+    const rgb = [], alpha = [];
+    ids = new Map();
     const colors = transparent ? [0, ...stats.colors] : stats.colors;
     for (const c of colors) {
       ids.set(c, ids.size);
@@ -108,20 +165,29 @@ async function encode(frame, stats, maxBytes) {
     }
     parts.push(chunk("PLTE", Uint8Array.from(rgb)));
     if (alpha.some(a => a !== 255)) parts.push(chunk("tRNS", Uint8Array.from(alpha)));
-    rows = indexedRows(frame, ids, depth);
-  } else {
-    const stride = width * 4 + 1;
-    rows = new Uint8Array(stride * height);
-    const out = new DataView(rows.buffer);
-    for (let y = 0; y < height; y++)
-      for (let x = 0; x < width; x++) out.setUint32(y * stride + 1 + x * 4, pixels[y * width + x]);
   }
   // IDAT and IEND each need 12 bytes in addition to the compressed payload.
   const limit = maxBytes - parts.reduce((sum, part) => sum + part.length, 0) - 24;
-  let compressed = await deflate(rows, limit);
-  if (!compressed && !indexed) {
-    subFilter(rows, width);
-    compressed = await deflate(rows, limit);
+  let compressed;
+  if (indexed) {
+    // Packing can hide repeated sequences from DEFLATE when rows shift by a pixel.
+    for (let bits = depth; bits <= 8; bits *= 2) {
+      compressed = await deflate(indexedRows(frame, ids, bits), limit);
+      if (!compressed && bits === 8 && height > 1)
+        compressed = await deflate(indexedRows(frame, ids, bits, true), limit);
+      if (compressed) {
+        if (bits !== depth) {
+          header[8] = bits;
+          parts[1] = chunk("IHDR", header);
+        }
+        break;
+      }
+    }
+  } else {
+    for (const filter of [0, 1, 2]) {
+      compressed = await deflate(rgbaRows(frame, filter), limit);
+      if (compressed) break;
+    }
   }
   if (!compressed) throw Error("編集後の .wplace が 1.5 MB を超えます");
   return dataUrl([...parts, chunk("IDAT", compressed), chunk("IEND", new Uint8Array())]);
@@ -159,11 +225,13 @@ function unfilter(row, prev, filter, step) {
   }
 }
 
-async function inflate(parts, size) {
+async function inflate(parts, size, signal) {
   const stream = new Blob(parts).stream().pipeThrough(new DecompressionStream("deflate"));
   const output = new Uint8Array(size);
   let pos = 0;
   const reader = stream.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
     for (;;) {
       const { value, done } = await reader.read();
@@ -174,31 +242,47 @@ async function inflate(parts, size) {
     }
     if (pos !== size) throw Error();
   } catch {
-    await reader.cancel().catch(() => {});
+    signal?.throwIfAborted();
+    await cancel();
     throw Error("PNG の展開に失敗しました");
+  } finally {
+    signal?.removeEventListener("abort", cancel);
   }
   return output;
 }
 
-// parseTemplate has checked the PNG structure, dimensions and legal color/depth pairs.
-async function decode(bytes, rect, signal) {
-  const view = new DataView(bytes.buffer);
-  const depth = bytes[24], type = bytes[25], channels = [1, 0, 3, 1, 2, 0, 4][type];
-  const bits = channels * depth, max = 2 ** depth - 1;
-  const parts = [];
-  let palette, alpha = new Uint8Array();
+function pngBytes(dataUrl) {
+  const encoded = dataUrl.slice(prefix.length);
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(encoded);
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// parseTemplate has already checked chunk boundaries.
+function checkChunks(bytes, visit) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   for (let i = 8; i < bytes.length;) {
     const end = i + 8 + view.getUint32(i);
     if (crc32(bytes.subarray(i + 4, end)) !== view.getUint32(end))
       throw Error("PNG のデータが破損しています");
-    const name = String.fromCharCode(...bytes.subarray(i + 4, i + 8));
-    const data = bytes.subarray(i + 8, end);
+    if (visit) visit(String.fromCharCode(...bytes.subarray(i + 4, i + 8)), bytes.subarray(i + 8, end));
+    i = end + 4;
+  }
+}
+
+function rasterInfo(bytes) {
+  const depth = bytes[24], type = bytes[25], channels = [1, 0, 3, 1, 2, 0, 4][type];
+  const bits = channels * depth, max = 2 ** depth - 1;
+  const parts = [];
+  let palette, alpha = new Uint8Array();
+  checkChunks(bytes, (name, data) => {
     if (name === "PLTE") palette = data;
     if (name === "tRNS") alpha = data;
     if (name === "IDAT") parts.push(data);
     if (name === "acTL") throw Error("アニメーション PNG は編集できません");
-    i = end + 4;
-  }
+  });
   const key = [];
   if (alpha.length && type !== 3) {
     if ((type !== 0 && type !== 2) || alpha.length !== channels * 2)
@@ -211,11 +295,69 @@ async function decode(bytes, rect, signal) {
     [0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4],
     [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2],
   ] : [[0, 0, 1, 1]];
+  return { depth, type, bits, max, parts, palette, alpha, key, passes };
+}
+
+// Only new uploads in the editor's size range need scanline validation.
+// Larger overlays remain shareable without unbounded server-side inflation.
+export async function checkUploadPng({ dataUrl, width, height }) {
+  const bytes = pngBytes(dataUrl);
+  if (width * height > MAX_PIXELS) return checkChunks(bytes);
+  const { depth, type, bits, max, parts, palette, passes } = rasterInfo(bytes);
+  const colors = type === 3 ? palette.length / 3 : 0;
+  const checkIndices = colors && colors <= max;
+  const reader = new Blob(parts).stream().pipeThrough(new DecompressionStream("deflate")).getReader();
+  let block = new Uint8Array(), pos = 0;
+  try {
+    for (const [x, y, dx, dy] of passes) {
+      if (x >= width || y >= height) continue;
+      const count = Math.ceil((width - x) / dx);
+      const length = Math.ceil(count * bits / 8);
+      // Only incomplete palettes need unfiltering. Keep at most two index rows.
+      let row = checkIndices && new Uint8Array(length);
+      let prev = checkIndices && new Uint8Array(length);
+      for (let line = y; line < height; line += dy) {
+        let filter, offset = -1;
+        while (offset < length) {
+          if (pos === block.length) {
+            const { done, value } = await reader.read();
+            if (done) throw Error();
+            block = value;
+            pos = 0;
+            if (!block.length) continue;
+          }
+          if (offset < 0) {
+            filter = block[pos++];
+            if (filter > 4) throw Error();
+            offset = 0;
+          }
+          const n = Math.min(length - offset, block.length - pos);
+          if (checkIndices) row.set(block.subarray(pos, pos + n), offset);
+          offset += n;
+          pos += n;
+        }
+        if (checkIndices) {
+          unfilter(row, prev, filter, 1);
+          for (let bit = 0; bit < count * depth; bit += depth)
+            if (((row[bit >>> 3] >>> (8 - depth - bit % 8)) & max) >= colors) throw Error();
+          [prev, row] = [row, prev];
+        }
+      }
+    }
+    if (pos !== block.length || !(await reader.read()).done) throw Error();
+  } catch {
+    await reader.cancel().catch(() => {});
+    throw Error("PNG の展開に失敗しました");
+  }
+}
+
+async function decode(bytes, rect, signal) {
+  const { depth, type, bits, max, parts, palette, alpha, key, passes } = rasterInfo(bytes);
   const { width, height } = rect;
   const size = passes.reduce((sum, [x, y, dx, dy]) =>
     x >= width || y >= height ? sum :
       sum + Math.ceil((height - y) / dy) * (1 + Math.ceil(Math.ceil((width - x) / dx) * bits / 8)), 0);
-  const rows = await inflate(parts, size);
+  const rows = await inflate(parts, size, signal);
   signal?.throwIfAborted();
   const pixels = new Uint32Array(width * height);
   const scale = n => depth === 8 ? n : Math.round(n * 255 / max);
@@ -278,10 +420,22 @@ export async function readFrame(template, signal) {
     if (pixels && cached.dataUrl === image.dataUrl && cached.width === rect.width && cached.height === rect.height)
       return { ...rect, pixels };
   }
-  const binary = atob(image.dataUrl.slice(prefix.length));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
-  return decode(bytes, rect, signal);
+  return decode(pngBytes(image.dataUrl), rect, signal);
+}
+
+function handOff(image, pixels) {
+  // The editor may never open. Do not pin up to 16 MiB until it does.
+  if (typeof WeakRef === "function")
+    importedPixels.set(image, { dataUrl: image.dataUrl, width: image.width, height: image.height,
+      pixels: new WeakRef(pixels) });
+}
+
+export async function countPainted(template, signal) {
+  const { pixels } = await readFrame(template, signal);
+  let total = 0;
+  for (let i = 0; i < pixels.length; i++) if (pixels[i]) total++;
+  handOff(template.image, pixels);
+  return total;
 }
 
 export async function importPng(file) {
@@ -300,8 +454,6 @@ export async function importPng(file) {
     colorPaletteMode: "all", order: 0, locked: false, hasPlaced: true, visible: true,
   }));
   const { pixels } = await decode(bytes, rect);
-  // Import validates the whole PNG even if the editor is never opened. Do not pin up to 16 MiB.
-  if (typeof WeakRef === "function")
-    importedPixels.set(template.image, { ...template.image, pixels: new WeakRef(pixels) });
+  handOff(template.image, pixels);
   return template;
 }

@@ -1,4 +1,4 @@
-import { parseWplaceURL, llzToWorldPixel, SCALE } from "./utils.js";
+import { parseWplaceURL, llzToWorldPixel, SCALE } from "./world.js";
 
 export const TAU = 2 * Math.PI;
 export const MAX_LENGTH = 32000;
@@ -33,7 +33,7 @@ export function arcTo(draw, x, y, radius, start, sweep) {
   if (steps > 2 * MAX_LENGTH) throw Error("曲線を短くしてください");
   for (let i = 0; i <= steps; i++) {
     const a = start + (sweep * i) / steps;
-    draw(x + radius * Math.cos(a), y + radius * Math.sin(a));
+    draw(x + radius * Math.cos(a), y + radius * Math.sin(a), a);
   }
 }
 

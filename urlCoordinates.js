@@ -1,6 +1,6 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { worldPixelFromURL, summarizePointDetailed } from './utils.js';
+import { worldPixelFromURL, summarizePointDetailed } from './map-tools.js';
 const form = document.getElementById("coord-form");
 
 setupCalculator(form, "URL解析エラー: ", () => {

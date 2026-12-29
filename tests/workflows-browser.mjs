@@ -7,7 +7,7 @@ import { toPixelCenterURL } from "../utils.js";
 const origin = process.env.TEST_ORIGIN || "http://127.0.0.1:8788";
 assert.ok(["127.0.0.1", "localhost"].includes(new URL(origin).hostname));
 const browser = await chromium.launch({ channel: "chrome" });
-const context = await browser.newContext({ baseURL: origin, serviceWorkers: "block" });
+const context = await browser.newContext({ baseURL: origin, serviceWorkers: "block", timezoneId: "America/New_York" });
 context.setDefaultTimeout(6000);
 const page = await context.newPage();
 const errors = [], posts = [];
@@ -33,6 +33,36 @@ const draw = async (p, radius) => {
 };
 
 try {
+  await page.goto("/paintCalc");
+  const route = new URLSearchParams({
+    calc: "paint-form-v2", startUrlInput: "https://wplace.live/?lat=0&lng=-179.999",
+    endUrlInput: "https://wplace.live/?lat=0&lng=180", roadWidth: 5, overlapWidth: 1,
+    run: 1, crossDateline: false, routeVersion: 2,
+  });
+  await page.goto("/paintCalc#" + route);
+  await page.waitForSelector("#requiredPx:visible");
+  assert.equal(await page.textContent("#requiredPx"), "10239970 px");
+  page.once("dialog", dialog => dialog.accept());
+  await page.click("#paint-form [type=submit]");
+  assert.equal(await page.textContent("#requiredPx"), "20 px");
+  await page.click(".form-tools button:first-child");
+  assert.equal(await page.evaluate(() => window.copied), page.url());
+  await page.reload();
+  assert.equal(await page.textContent("#requiredPx"), "20 px");
+  await page.goBack();
+  await page.waitForSelector("#result", { state: "hidden" });
+  assert.equal(await page.inputValue("#startUrlInput"), "");
+
+  // Editing an unambiguous 02:31 into the repeated hour must not inherit standard time.
+  await page.goto("/finishPaint");
+  for (const [id, value] of Object.entries({
+    dt1: "2026-11-01T01:30", rem1: "120", dt2: "2026-11-01T02:31", rem2: "60",
+  })) await page.fill("#" + id, value);
+  await page.reload();
+  await page.fill("#dt2", "2026-11-01T01:31");
+  await page.click("#finish-form [type=submit]");
+  assert.equal(await page.textContent("#outFinish"), "2026/11/01 01:32");
+
   await page.goto("/roadDesign");
   await page.waitForSelector(ready);
   await draw(page, 99);
@@ -117,7 +147,30 @@ try {
   await page.click("[data-id=undo]");
   assert.deepEqual(await file(), original);
   await page.click("[data-id=redo]");
+  await page.evaluate(() => {
+    window.draftWrites = 0;
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (key === "rc:templateDraft") window.draftWrites++;
+      return set.call(this, key, value);
+    };
+  });
+  const placement = page.locator("#placement");
+  await placement.pressSequentially("https://wplace.live/?lat=12.45678&lng=137.55629849677734&zoom=15");
+  assert.ok(await page.isDisabled("#share"));
+  assert.equal(await page.locator("#download[href]").count(), 0);
+  await placement.press("Enter");
+  assert.notDeepEqual((await file()).bounds, rotated.bounds);
+  assert.equal(await page.evaluate(() => window.draftWrites), 1);
+  await page.click("[data-id=undo]");
+  assert.deepEqual(await file(), rotated);
+  await placement.pressSequentially(cell(500));
+  await placement.blur();
+  const moved = await file();
+  assert.equal(await page.evaluate(() => window.draftWrites), 3);
+  await page.click("[data-id=undo]");
   await page.fill("#placement", cell(500));
+  assert.deepEqual(await file(), moved);
   assert.notDeepEqual((await file()).bounds, rotated.bounds);
   await page.click("[data-id=undo]");
   assert.deepEqual(await file(), rotated);

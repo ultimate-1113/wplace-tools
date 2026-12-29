@@ -1,6 +1,6 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { parseWplaceURL, llzToWorldPixel, roadUrlToWplaceUrl, wplaceUrlToRoadUrls } from './utils.js';
+import { parseWplaceURL, llzToWorldPixel, roadUrlToWplaceUrl, wplaceUrlToRoadUrls } from './map-tools.js';
 const form = document.getElementById('convert-form');
 
 setupCalculator(form, "変換エラー: ", () => {

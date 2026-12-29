@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   readdir,
@@ -8,6 +9,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
+import { relative, sep } from "node:path";
 import { buildOffline } from "./offline-build.js";
 import { buildGuide } from "./build-mcp.js";
 const pages = (await readdir(".")).filter((n) => n.endsWith(".html"));
@@ -18,15 +20,26 @@ const common = {
   entryNames: "assets/[name]-[hash]",
   metafile: true,
   bundle: true,
+  charset: "utf8",
   minify: true,
   outdir: "dist",
   format: "esm",
   target: "es2022",
 };
-const worker = await build({ ...common, entryPoints: ["road-worker.js"] });
-const workerFile = Object.keys(worker.metafile.outputs)[0].split("/").at(-1);
-const { metafile } = await build({
+const worker = await build({ ...common, entryPoints: ["road-worker.js"], write: false });
+const [[workerOutput, workerInfo]] = Object.entries(worker.metafile.outputs);
+const workerBody = worker.outputFiles[0].contents;
+// A tab may outlive the waiting service worker that knew its asset manifest.
+function pin(path, body) {
+  const hash = createHash("sha256").update(body).digest("base64url");
+  return path.replace(/-[A-Z0-9]{8}\./, "-" + hash + "$&");
+}
+const workerPath = pin(workerOutput, workerBody);
+const workerFile = workerPath.split("/").at(-1);
+await mkdir("dist/assets", { recursive: true });
+const { metafile, outputFiles } = await build({
   ...common,
+  write: false,
   entryPoints: entries,
   splitting: true,
   chunkNames: "assets/chunk-[hash]",
@@ -39,7 +52,32 @@ const { metafile } = await build({
     },
   }],
 });
-const outputs = { ...metafile.outputs, ...worker.metafile.outputs };
+// Pin the final bytes of lazy modules and their dependencies in the importing
+// URL. Resolve children first: rewriting a child URL changes its parent too.
+const bundles = new Map(outputFiles.map(file => [relative(".", file.path).split(sep).join("/"), file]));
+const names = new Map();
+const outputs = { [workerPath]: { ...workerInfo, body: workerBody } };
+function emit(path) {
+  if (names.has(path)) {
+    if (!names.get(path)) throw Error("Cyclic bundle imports: " + path);
+    return names.get(path);
+  }
+  names.set(path, null);
+  const info = metafile.outputs[path];
+  let body = bundles.get(path).text;
+  const imports = info.imports.map(dep => {
+    if (dep.external) return dep;
+    const name = emit(dep.path);
+    body = body.replaceAll("./" + dep.path.split("/").at(-1), "./" + name.split("/").at(-1));
+    return { ...dep, path: name };
+  });
+  const name = path.endsWith(".js") || info.entryPoint === "editor.css" ? pin(path, body) : path;
+  names.set(path, name);
+  outputs[name] = { ...info, imports, body };
+  return name;
+}
+for (const path of bundles.keys()) emit(path);
+for (const [name, info] of Object.entries(outputs)) await writeFile(name, info.body);
 const assets = new Map(Object.entries(outputs).filter(([,info]) => info.entryPoint)
   .map(([path, info]) => [info.entryPoint, path.slice(5)]));
 for (const file of ["sitemap.xml", "_headers"])
@@ -64,7 +102,7 @@ const limits = {
 };
 const size = (content) => gzipSync(content, { level: 9 }).length;
 const sizes = new Map();
-for (const path of Object.keys(outputs)) sizes.set(path, size(await readFile(path)));
+for (const [path, info] of Object.entries(outputs)) sizes.set(path, size(info.body));
 const header = await readFile("layout/header.html", "utf8");
 const footer = await readFile("layout/footer.html", "utf8");
 for (const page of pages) {

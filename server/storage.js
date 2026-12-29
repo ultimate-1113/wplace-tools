@@ -1,4 +1,5 @@
 import { parseTemplate } from "../template.js";
+import { checkUploadPng } from "../editor-png.js";
 import { digest, hash, HttpError } from "./http.js";
 import { decodeJSON, encodeJSON } from "./encoding.js";
 
@@ -83,7 +84,7 @@ export async function catalog(db, options) {
 export async function getTemplate(db, id) {
   if (!validId(id)) throw new HttpError(404, "テンプレートが見つかりません");
   const row = await db
-    .prepare("SELECT source,official FROM templates WHERE id=? AND state='active'")
+    .prepare("SELECT source,official,listed FROM templates WHERE id=? AND state='active'")
     .bind(id)
     .first()
     .catch(storageError);
@@ -101,6 +102,7 @@ export async function share(db, source, key, listed = false, ownerId = null) {
   let t;
   try {
     t = parseTemplate(source);
+    await checkUploadPng(t.image);
   } catch (error) {
     throw new HttpError(400, error instanceof SyntaxError ? ".wplace 形式を確認してください" : error.message);
   }

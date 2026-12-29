@@ -1,24 +1,29 @@
 import "./menu.js";
-import { show, message, submitTemplate, invalidate, invalidPlacement } from "./template-view.js";
-import { LIMIT, parseTemplate } from "./template.js";
+import { show, message, submitTemplate, invalidPlacement, readingTemplate } from "./template-view.js";
+import { LIMIT, checkedSource, parseTemplate } from "./template.js";
 import { placeTemplate } from "./placement.js";
 import { initCatalog, loadCatalog } from "./catalog.js";
-import { onRestore, saveDraft } from "./studio.js";
+import { onRestore, saveDraft, draftSnapshot } from "./studio.js";
 const placement = document.getElementById("placement");
 const note = document.getElementById("publishNote");
-let original, position;
+let original, position, typing;
 function openTemplate(text, template = parseTemplate(text)) {
   show(text, template);
   original = { text, template };
   position = "";
+  typing = false;
   placement.value = "";
   return template;
 }
-placement.oninput = () => {
+function applyPlacement(event) {
+  if (!original) return;
+  typing = !!event && (event.isComposing || event.inputType?.startsWith("delete") ||
+    (event.inputType === "insertText" && event.data?.length === 1));
   const url = placement.value.trim();
   note.hidden = !selected || (!url && selected.text === original.text);
   try {
     if (!url) {
+      typing = false;
       invalidPlacement(false);
       if (position) show(original.text, original.template, false);
       else message("");
@@ -26,20 +31,29 @@ placement.oninput = () => {
       return;
     }
     const { template, x, y } = placeTemplate(original.template, url);
-    invalidPlacement(false);
-    if (position !== x + "," + y) show(JSON.stringify(template), template, false);
-    position = x + "," + y;
+    const next = x + "," + y;
+    // A partially typed longitude can already be valid. Commit one move, not one per digit.
+    invalidPlacement(typing && position !== next);
+    if (!typing && position !== next) {
+      show(checkedSource(JSON.stringify(template)), template, false);
+      position = next;
+    }
     message(`設置地点（中心）: (${x}, ${y})`);
   } catch (err) {
     invalidPlacement(true);
     message(err.message);
   }
+}
+placement.oninput = applyPlacement;
+placement.onblur = () => { if (typing) applyPlacement(); };
+placement.onkeydown = event => {
+  if (typing && !event.isComposing && (event.key === "Enter" || event.key === "Tab")) applyPlacement();
 };
 const el = id => document.getElementById(id);
 const upload = el("upload"), png = el("pngInput");
 const publish = el("publish"), published = el("published");
 const id = new URLSearchParams(location.search).get("id");
-let selected, version = 0;
+let selected, accepted, reading = false, version = 0;
 
 el("output").addEventListener("edited", event => {
   original = event.detail;
@@ -47,83 +61,110 @@ el("output").addEventListener("edited", event => {
   placement.value = "";
   position = "";
 });
-function resetSelection() {
-  version++;
-  document.dispatchEvent(new Event("template-local"));
-  selected = null;
-  note.hidden = true;
-  original = null;
-  publish.disabled = true;
+function syncPublish() {
+  publish.disabled = reading || !selected || selected.sending || published.hasAttribute("href");
+  el("neutral").disabled = reading || !!selected?.sending;
+}
+function clearPublished() {
   published.removeAttribute("href");
   published.textContent = "";
-  invalidate();
-  el("output").hidden = true;
-  message("");
 }
-onRestore(text => {
-  resetSelection();
-  upload.value = png.value = "";
-  openTemplate(text);
+function finishReading() {
+  // Restore the last accepted file name as well as the publication target.
+  for (const input of [upload, png]) {
+    if (accepted?.input !== input) input.value = "";
+    else if (input.files !== accepted.files) input.files = accepted.files;
+  }
+  reading = false;
+  readingTemplate(false);
+  syncPublish();
+}
+function openLocal(text, template, input) {
+  openTemplate(text, template);
+  document.dispatchEvent(new Event("template-local"));
+  accepted = input && { input, files: input.files };
+  selected = input === upload ? { text, key: crypto.randomUUID() } : null;
+  note.hidden = true;
+  clearPublished();
+}
+onRestore((text, isCurrent) => {
+  version++;
+  try {
+    const template = parseTemplate(text);
+    if (!isCurrent()) return false;
+    openLocal(text, template);
+    return true;
+  } finally {
+    finishReading();
+  }
 });
 upload.onchange = png.onchange = async event => {
   const input = event.target;
   const file = input.files[0];
   if (!file) return;
-  resetSelection();
-  const token = version;
-  (input === upload ? png : upload).value = "";
+  const token = ++version;
+  reading = true;
+  readingTemplate(true);
+  syncPublish();
   try {
     if (input === png) {
+      const before = draftSnapshot();
       const { importPng } = await import("./editor.js");
       const template = await importPng(file);
       if (token !== version) return;
       const text = JSON.stringify(template);
-      openTemplate(text, template);
-      saveDraft(text);
+      openLocal(text, template, input);
+      saveDraft(text, before);
       return;
     }
     if (file.size > LIMIT) throw Error("アップロード上限は1.5 MBです");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
     if (token !== version) return;
-    openTemplate(text);
-    selected = { text, key: crypto.randomUUID() };
-    publish.disabled = false;
+    openLocal(text, parseTemplate(text), input);
   } catch (err) {
     if (token === version) message(err.message);
+  } finally {
+    if (token === version) finishReading();
   }
 };
 el("neutral").onchange = () => {
   if (!selected) return;
   selected = { text: selected.text, key: crypto.randomUUID() };
-  published.removeAttribute("href");
-  published.textContent = "";
-  publish.disabled = false;
+  clearPublished();
+  syncPublish();
 };
+document.addEventListener("template-moderated", ({ detail }) => {
+  if (detail?.action !== "hide" && detail?.action !== "delete") return;
+  if (!published.href || new URL(published.href).searchParams.get("id") !== detail.id) return;
+  clearPublished();
+  syncPublish();
+});
 publish.onclick = async () => {
   const entry = selected;
-  if (!entry) return;
-  publish.disabled = true;
-  el("neutral").disabled = true;
+  if (!entry || publish.disabled) return;
+  entry.sending = true;
+  syncPublish();
+  const token = version;
+  const current = () => selected === entry && version === token;
   try {
     let text = entry.text;
     if (el("neutral").checked) {
       const { neutralSource } = await import("./neutral.js");
-      text = await neutralSource(text);
+      text = checkedSource(await neutralSource(text));
     }
-    if (selected !== entry) return;
-    const url = await submitTemplate(text, entry.key, true);
-    if (selected === entry) {
+    if (!current()) return;
+    const url = await submitTemplate(text, entry.key, true, current);
+    if (!url) return;
+    if (current()) {
       published.href = url;
       published.textContent = "公開したテンプレート";
     }
     await loadCatalog();
   } catch (err) {
-    if (entry === selected) {
-      publish.disabled = false;
-      message(err.message);
-    }
+    if (current()) message(err.message);
   } finally {
-    el("neutral").disabled = false;
+    entry.sending = false;
+    syncPublish();
   }
 };
 
@@ -133,9 +174,11 @@ async function loadTemplate() {
   const response = await fetch("/api/templates/" + id);
   if (!response.ok) throw Error("テンプレートが見つかりません");
   const flag = response.headers.get("X-Template-Official");
+  const listed = response.headers.get("X-Template-Listed");
   const text = await response.text();
   const image = version === 0 ? openTemplate(text).image.dataUrl : null;
-  return { image, official: flag === "1" ? true : flag === "0" ? false : undefined };
+  return { image, official: flag === "1" ? true : flag === "0" ? false : undefined,
+    listed: listed === "1" ? true : listed === "0" ? false : undefined };
 }
 const opened = loadTemplate().catch(err => { if (!version) message(err.message); });
 initCatalog(opened);

@@ -2,11 +2,11 @@ const el = id => document.getElementById(id);
 const catalog = el("catalog");
 const search = el("search");
 const selectedId = () => new URLSearchParams(location.search).get("id");
-const current = selectedId();
+let current = selectedId();
 const nav = window.navigation;
 const pageSize = 12;
 const stacked = () => !matchMedia("(min-width: 54rem)").matches;
-let page = 0, pending, observer, timer, scrollTimer, opened, snapshot;
+let page = 0, pending, observer, timer, scrollTimer, opened, snapshot, retry;
 let starts = [null];
 let local = false, composing = false, query = search.value;
 
@@ -35,18 +35,22 @@ function saveView() {
 }
 
 function select(event, id) {
-  remember(id);
   if (event.defaultPrevented || event.button || event.ctrlKey || event.metaKey ||
       event.shiftKey || event.altKey) return;
+  const promoted = el("scope").value === "recent";
+  // Reopening the same work reuses the entry, including its pagehide save.
+  if (promoted && id === current) page = catalog.scrollTop = 0;
   const view = saveView();
   if (!view) return;
   // Give each entry its own view, then let the normal page boot load the work.
   const revealTemplate = stacked() ? id : null;
   try {
-    if (id !== current)
-      history.pushState({ catalog: { ...view, id }, revealTemplate }, "", event.currentTarget.href);
-    else if (revealTemplate)
-      history.replaceState({ ...history.state, catalog: view, revealTemplate }, "");
+    if (id !== current) {
+      // The source entry keeps its position; the destination follows the new order.
+      if (promoted) view.page = view.scrollTop = 0;
+      history.pushState({ catalog: { ...view, id }, openCatalogId: id, revealTemplate }, "", event.currentTarget.href);
+    } else
+      history.replaceState({ ...history.state, catalog: view, openCatalogId: id, revealTemplate }, "");
   } catch { return; }
   event.preventDefault();
   location.reload();
@@ -65,13 +69,34 @@ window.addEventListener("popstate", () => {
   if (selectedId() !== current) location.reload();
 });
 function refreshList() {
-  if (snapshot && !document.hidden) loadCatalog(page, catalog.scrollTop);
+  if (document.hidden) return;
+  syncStars();
+  if (catalog.getAttribute("aria-busy") !== "false") return;
+  if (retry) retry();
+  else if (snapshot) loadCatalog(page, catalog.scrollTop);
 }
 window.addEventListener("pageshow", event => {
   if (event.persisted) refreshList();
 });
 document.addEventListener("visibilitychange", refreshList);
-document.addEventListener("template-moderated", () => loadCatalog(page, catalog.scrollTop));
+window.addEventListener("storage", event => {
+  if (event.key === "rc:favorites" || event.key === null) syncStars();
+});
+document.addEventListener("template-moderated", ({ detail }) => {
+  if (detail?.action !== "hide" && detail?.action !== "delete") return;
+  if (detail.id === current && selectedId() === current) {
+    try {
+      const url = new URL(location.href);
+      url.searchParams.delete("id");
+      const view = saveView();
+      history.replaceState({ ...history.state, catalog: { ...view, id: null },
+        openCatalogId: null, revealTemplate: null }, "", url);
+      current = null;
+      saveView();
+    } catch { /* Never reload away local edits if history is unavailable. */ }
+  }
+  loadCatalog(page, catalog.scrollTop);
+});
 
 function readList(key) {
   try {
@@ -84,15 +109,28 @@ function readList(key) {
 
 function save(key, ids) {
   try {
-    localStorage.setItem("rc:" + key, JSON.stringify(ids.slice(0, 50)));
-    return true;
+    const saved = ids.slice(0, 50);
+    localStorage.setItem("rc:" + key, JSON.stringify(saved));
+    return saved;
   } catch {
     return false;
   }
 }
 
 function remember(id) {
-  save("recent", [id, ...readList("recent").filter(item => item !== id)]);
+  return save("recent", [id, ...readList("recent").filter(item => item !== id)]);
+}
+
+function mark(star, active) {
+  star.setAttribute("aria-pressed", String(active));
+  star.textContent = active ? "★" : "☆";
+}
+
+function syncStars(ids = readList("favorites")) {
+  for (const row of catalog.children) {
+    const [link, button] = row.children;
+    mark(button, ids.includes(link.dataset.id));
+  }
 }
 
 function createRow(item, favorites) {
@@ -101,10 +139,7 @@ function createRow(item, favorites) {
   const link = document.createElement("a");
   link.href = "?id=" + item.id;
   link.onclick = event => select(event, item.id);
-  if (!local && item.id === current) {
-    link.setAttribute("aria-current", "page");
-    if (el("scope").value !== "recent") remember(item.id);
-  }
+  if (!local && item.id === current) link.setAttribute("aria-current", "page");
   link.dataset.id = item.id;
   const title = document.createElement("bdi");
   title.translate = false;
@@ -119,19 +154,17 @@ function createRow(item, favorites) {
   const star = document.createElement("button");
   star.type = "button";
   star.setAttribute("aria-label", "お気に入り");
-  function mark(active) {
-    star.setAttribute("aria-pressed", String(active));
-    star.textContent = active ? "★" : "☆";
-  }
-  mark(favorites.includes(item.id));
+  mark(star, favorites.includes(item.id));
   star.onclick = () => {
     const ids = readList("favorites");
-    const remove = ids.includes(item.id);
-    if (!save("favorites", remove ? ids.filter(id => id !== item.id) : [item.id, ...ids])) {
+    const remove = star.getAttribute("aria-pressed") === "true";
+    if (ids.includes(item.id) !== remove) return syncStars(ids);
+    const saved = save("favorites", remove ? ids.filter(id => id !== item.id) : [item.id, ...ids]);
+    if (!saved) {
       el("message").textContent = "お気に入りを保存できません";
       return;
     }
-    mark(!remove);
+    syncStars(saved);
     if (el("scope").value === "favorites") reload();
   };
   row.append(link, star);
@@ -187,12 +220,23 @@ export function initCatalog(initial) {
     starts = view.starts.slice();
     page = view.page;
   }
-  const loaded = loadCatalog(page, restore ? view.scrollTop : 0);
+  const clicked = current && history.state?.openCatalogId === current;
+  const reveal = current && history.state?.revealTemplate === current;
+  const record = current && (!restore || clicked);
+  const recent = record && el("scope").value === "recent";
+  const loaded = loadCatalog(page, restore ? view.scrollTop : 0, recent ? initial : null);
+  if (record && !recent) initial.then(async work => {
+    if (!work?.image) return;
+    // Older responses may lack the listed flag. Only a public row can confirm it.
+    if (!work.official && !work.listed && (work.listed === false || !await loaded)) return;
+    if (!local && current && selectedId() === current) remember(current);
+  });
   // Consume the click before awaiting either request, even if the user goes back.
-  if (!current || history.state?.revealTemplate !== current) return;
+  if (!clicked && !reveal) return;
   try {
-    history.replaceState({ ...history.state, revealTemplate: null }, "");
+    history.replaceState({ ...history.state, openCatalogId: null, revealTemplate: null }, "");
   } catch { return; }
+  if (!reveal) return;
   Promise.all([initial, loaded]).then(([work]) => {
     if (!work?.image) return;
     requestAnimationFrame(() => {
@@ -203,15 +247,16 @@ export function initCatalog(initial) {
   });
 }
 
-export async function loadCatalog(targetPage = page, scrollTop = 0) {
+export async function loadCatalog(targetPage = page, scrollTop = 0, openingRecent = null) {
   pending?.abort();
+  retry = undefined;
   observer?.disconnect();
   pending = new AbortController();
   const { signal } = pending;
   catalog.setAttribute("aria-busy", "true");
   el("prev").disabled = el("next").disabled = true;
   const scope = el("scope").value;
-  const ids = scope === "all" ? null : readList(scope);
+  let ids = scope === "all" ? null : readList(scope);
   const params = new URLSearchParams({
     q: query.trim(), limit: ids ? 50 : pageSize,
   });
@@ -219,7 +264,7 @@ export async function loadCatalog(targetPage = page, scrollTop = 0) {
   if (ids) params.set("ids", ids.join(","));
   else if (starts[targetPage]) params.set("cursor", starts[targetPage]);
   // Only paging can reuse a private list. An explicit load always revalidates it.
-  const key = ids && scope + ":" + params;
+  let key = ids && scope + ":" + params;
   const cached = targetPage !== page && snapshot?.key === key ? snapshot.items : null;
   snapshot = undefined;
   try {
@@ -231,6 +276,17 @@ export async function loadCatalog(targetPage = page, scrollTop = 0) {
       items = await response.json();
     }
     if (signal.aborted) return;
+    if (!ids && targetPage > 0 && !items.length) return loadCatalog(targetPage - 1, scrollTop);
+    const includesCurrent = items.some(item => item.id === current);
+    if (openingRecent) {
+      const work = await openingRecent;
+      if (signal.aborted) return;
+      if (!local && work?.image && includesCurrent && (work.official || work.listed !== false)) {
+        ids = remember(current) || ids;
+        params.set("ids", ids.join(","));
+        key = scope + ":" + params;
+      }
+    }
     page = targetPage;
     if (ids) {
       if (!cached) items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
@@ -252,8 +308,10 @@ export async function loadCatalog(targetPage = page, scrollTop = 0) {
     el("pageNo").value = page + 1;
     el("pager").hidden = !page && !more;
     saveView();
+    return includesCurrent;
   } catch {
     if (!signal.aborted) {
+      retry = () => loadCatalog(targetPage, scrollTop);
       catalog.textContent = "一覧を取得できません";
       el("pager").hidden = true;
     }

@@ -80,9 +80,21 @@ async function headersFor({ user, siteKey }, action) {
   return headers;
 }
 
-// The road designer can share without a mounted account panel.
+// Only the template page has a displayed account to compare against.
+let displayed;
 export async function submissionHeaders(listed) {
-  return headersFor(await api("auth/session"), listed ? "publish" : "share");
+  const expected = displayed;
+  const config = await api("auth/session");
+  if (expected !== displayed) throw Error("送信をキャンセルしました");
+  if (expected && (expected.user?.id !== config.user?.id || expected.user?.login !== config.user?.login)) {
+    expected.refresh(config);
+    throw Error("送信をキャンセルしました");
+  }
+  // A fresh login by the same user can rotate the CSRF token.
+  if (expected?.user) expected.user.csrf = config.user.csrf;
+  const headers = await headersFor(config, listed ? "publish" : "share");
+  if (expected !== displayed) throw Error("送信をキャンセルしました");
+  return headers;
 }
 
 const reasons = { spam: "スパム", abuse: "不適切な内容", rights: "権利侵害", other: "その他" };
@@ -124,12 +136,18 @@ export function mountModeration(container, id, opened) {
     return node;
   }
 
-  async function init() {
-    const config = await api("auth/session");
+  let generation = 0;
+  async function init(config) {
+    const active = ++generation;
     const { user } = config;
+    account.replaceChildren();
+    current.replaceChildren();
+    list.replaceChildren();
+    status.textContent = "";
+    displayed = user || config.oauth !== false ? { user, refresh } : undefined;
     async function post(action, target, reason) {
       const headers = action === "report" ? await headersFor(config, "report") : csrf(user);
-      if (action === "report" && !selected) return;
+      if (active !== generation || (action === "report" && !selected)) return;
       await api("moderation", {
         method: "POST", headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ action, id: target, reason }),
@@ -141,13 +159,13 @@ export function mountModeration(container, id, opened) {
         const control = button(label, async () => {
           if (!confirm(target + "\n" + prompt)) return;
           await post(action, target);
-          if (row === current && !selected) {
-            // A late success must not reload away the newly opened local work.
-            document.dispatchEvent(new Event("template-moderated"));
-            return;
-          }
-          if (target === id && action !== "dismiss") location.replace("/junctionTemplates");
-          else location.reload();
+          if (active === generation && selected && target === id && action !== "dismiss")
+            return location.replace("/junctionTemplates");
+          // A late success must not reload away the newly opened local work.
+          document.dispatchEvent(new CustomEvent("template-moderated", { detail: { id: target, action } }));
+          if (active !== generation) return;
+          list.replaceChildren();
+          return refreshList?.();
         });
         if (action === "delete") control.className = "destructive";
         row.append(control);
@@ -157,11 +175,18 @@ export function mountModeration(container, id, opened) {
       add("delete", "削除する", "本文を削除します。元に戻せません。よろしいですか？");
     }
 
-    let revision = 0;
+    let revision = 0, refreshList;
     async function page(view, heading, offset = 0) {
       const ticket = ++revision;
-      const data = await api(`moderation?view=${view}&offset=${offset}`);
-      if (revision !== ticket) return;
+      refreshList = () => page(view, heading, offset);
+      let data;
+      try {
+        data = await api(`moderation?view=${view}&offset=${offset}`);
+      } catch (error) {
+        if (active === generation && revision === ticket) status.textContent = error.message;
+        return;
+      }
+      if (active !== generation || revision !== ticket) return;
       list.replaceChildren(element("h3", heading));
       if (!data.items.length) list.append(element("p", "該当する投稿はありません"));
       for (const item of data.items) {
@@ -204,9 +229,10 @@ export function mountModeration(container, id, opened) {
     // Only anonymous viewers can infer all their controls from a successful read.
     // Actual reports and mutations always check current permissions server-side.
     const official = user ? undefined : (await opened)?.official;
-    if (!selected) return;
-    const access = typeof official === "boolean" ? { report: !official } : await api("moderation?id=" + id);
-    if (!selected) return;
+    if (!selected || active !== generation) return;
+    const access = typeof official === "boolean" ? { report: !official } :
+      config.access ?? await api("moderation?id=" + id);
+    if (!selected || active !== generation) return;
     if (access.manage) controls(current, id, access.hidden, false);
     if (access.report) {
       const reason = element("select");
@@ -216,7 +242,7 @@ export function mountModeration(container, id, opened) {
       const send = button("この投稿を通報", async () => {
         if (!confirm(id + "\nこの投稿を通報しますか？")) return;
         await post("report", id, reason.value);
-        if (!selected) return;
+        if (!selected || active !== generation) return;
         reason.remove();
         send.remove();
         status.textContent = "通報を受け付けました";
@@ -226,9 +252,21 @@ export function mountModeration(container, id, opened) {
     if (current.childElementCount) panel.hidden = false;
   }
 
-  return init().catch(() => {
+  function failed() {
     if (!selected) return;
     status.textContent = "一覧を取得できません";
     panel.hidden = false;
-  });
+  }
+  function refresh(config) {
+    const ready = init(config);
+    const ticket = generation;
+    return ready.catch(() => { if (generation === ticket) failed(); });
+  }
+  // A submission may have already refreshed the panel before this first read returns.
+  const initial = displayed = { refresh };
+  const headers = selected && /^[A-Za-z0-9_-]{16}$/.test(id) ? { "X-Template-ID": id } : {};
+  return api("auth/session", { headers }).then(
+    config => { if (displayed === initial) return refresh(config); },
+    () => { if (displayed === initial) failed(); },
+  );
 }

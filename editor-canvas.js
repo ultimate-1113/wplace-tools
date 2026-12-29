@@ -1,6 +1,53 @@
 import { beginStroke, inside, pixelAt } from "./editor-core.js";
 
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+const samePoint = (a, b) => a.x === b.x && a.y === b.y;
+
+function queueSegment(pending, at) {
+  const { last, path } = pending;
+  if (samePoint(last, at)) return;
+  pending.last = at;
+  // A single-color stroke need only replay each edge once, in either direction.
+  if (path.some(([a, b]) => (samePoint(a, last) && samePoint(b, at)) ||
+      (samePoint(b, last) && samePoint(a, at)))) return;
+  const previous = path.at(-1);
+  if (previous && samePoint(previous[1], last)) {
+    // Merge collinear steps only when they continue in the same direction.
+    const dx = last.x - previous[0].x, dy = last.y - previous[0].y;
+    const x = at.x - last.x, y = at.y - last.y;
+    if (dx * y === dy * x && dx * x + dy * y > 0) {
+      previous[1] = at;
+      return;
+    }
+  }
+  // Keep both endpoints so even overflow can't join unrelated corners.
+  if (path.length === 32) path.pop();
+  path.push([last, at]);
+}
+
+// Intersect the segment's parameter range with each axis before rounding.
+// Both samples can be outside even when the stroke crosses the entire image.
+function clipSegment({ width, height }, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let first = 0, last = 1;
+  function intersect(start, delta, size) {
+    if (!delta) return start >= 0 && start < size;
+    const lo = -start / delta, hi = (size - 1 - start) / delta;
+    first = Math.max(first, Math.min(lo, hi));
+    last = Math.min(last, Math.max(lo, hi));
+    return first <= last;
+  }
+  if (!intersect(a.x, dx, width) || !intersect(a.y, dy, height)) return;
+  const at = t => ({ x: a.x + Math.round(dx * t), y: a.y + Math.round(dy * t) });
+  return [at(first), at(last)];
+}
+
+// Division and projection can round to opposite sides of a pixel boundary.
+function blankCell(pixel, origin, scale) {
+  const cell = Math.ceil((pixel - origin) / scale);
+  const projected = Math.floor(origin + cell * scale);
+  return cell + (pixel - projected);
+}
 
 // A nearest-neighbor sample can miss an entire one-cell road at fit zoom.
 // Project occupied cells instead, scanning only the visible part of each image.
@@ -9,12 +56,12 @@ function paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, first, e
   first = clamp(first, 0, height);
   end = clamp(end, 0, height);
   data.fill(0, first * width * 4, end * width * 4);
-  sources.fill(0, first * width, end * width);
+  sources?.fill(0, first * width, end * width);
   const out = new DataView(data.buffer);
   function project(image, removed) {
     const dx = image.x - frame.x, dy = image.y - frame.y;
-    const left = Math.max(0, Math.ceil(-ox / scale) - dx);
-    const right = Math.min(image.width, Math.ceil((width - ox) / scale) - dx);
+    const left = Math.max(0, Math.floor(-ox / scale) - dx);
+    const right = Math.min(image.width, Math.floor((width - ox) / scale) + 1 - dx);
     const top = Math.max(0, Math.floor((first - oy) / scale) - dy);
     const bottom = Math.min(image.height, Math.floor((end - oy) / scale) + 1 - dy);
     for (let y = top; y < bottom; y++) {
@@ -38,8 +85,8 @@ function paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, first, e
         } else if (marked) c = 0xff2762ff;
         else if (marks && out.getUint32(dest) === 0xff2762ff) continue;
         out.setUint32(dest, c);
-        // The last visible contributor wins. Zero means no source in this frame.
-        sources[row + col] = removed ? 0 : i + 1;
+        // One-based indices: positive for the frame, negative for removals.
+        if (sources) sources[row + col] = removed ? -i - 1 : i + 1;
       }
     }
   }
@@ -65,18 +112,25 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     };
   }
 
-  function cell(p) {
+  function cell(p, syncAll = false) {
     if (scale < 1) {
       const px = Math.floor(p.x), py = Math.floor(p.y);
       // A click can arrive before the first repaint after a zoom or a stroke.
-      if (!drag && animation && py >= firstRow && py < endRow) {
+      if ((!drag || !sources) && animation && (syncAll || (py >= firstRow && py < endRow))) {
         cancelAnimationFrame(animation);
         paint();
       }
       const i = px >= 0 && px < canvas.width ? sources?.[py * canvas.width + px] : 0;
-      if (i) return { x: (i - 1) % frame.width, y: Math.floor((i - 1) / frame.width) };
+      if (i > 0) return { x: (i - 1) % frame.width, y: Math.floor((i - 1) / frame.width) };
+      if (i < 0 && diff) {
+        const index = -i - 1;
+        return {
+          x: index % diff.width + diff.x - frame.x,
+          y: Math.floor(index / diff.width) + diff.y - frame.y,
+        };
+      }
       // For a blank pixel choose a cell that actually projects into it.
-      return { x: Math.ceil((px - left()) / scale), y: Math.ceil((py - top()) / scale) };
+      return { x: blankCell(px, left(), scale), y: blankCell(py, top(), scale) };
     }
     return { x: Math.floor((p.x - left()) / scale), y: Math.floor((p.y - top()) / scale) };
   }
@@ -91,8 +145,19 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     buffer ??= ctx.createImageData(w, h);
     const bytes = buffer.data;
     if (scale < 1) {
-      sources ??= new Uint32Array(w * h);
-      paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, firstRow, endRow);
+      const preview = drag?.mode === "line" && drag.last;
+      if (!sources) {
+        sources = new Int32Array(w * h);
+        if (preview) {
+          // A resize invalidated the frozen targets. Rebuild them from the base.
+          drag.stroke.reset();
+          paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, 0, h);
+          drag.stroke.draw(drag.start, drag.last);
+        }
+      }
+      // Draw the line preview without letting it become its own snap target.
+      const targets = preview ? null : sources;
+      paintSmall(buffer, targets, frame, diff, marks, ox, oy, scale, firstRow, endRow);
     } else for (let py = 0, i = 0; py < h; py++) {
       const y = Math.floor((py - oy) / scale);
       for (let px = 0; px < w; px++, i += 4) {
@@ -156,6 +221,8 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     const h = Math.max(frame.height, diff ? diff.y - frame.y + diff.height : 0) - y;
     fitScale = Math.min((canvas.width - 8) / w, (canvas.height - 8) / h, 48);
     if (fitScale >= 1) fitScale = Math.floor(fitScale);
+    // Apply a higher minimum on resize, not on the next zoom-out gesture.
+    if (!scale || scale < fitScale) fit = true;
     if (fit) {
       cx = x + w / 2;
       cy = y + h / 2;
@@ -227,6 +294,7 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     hover?.(inside(frame, at) ? at : null);
     if (!drag || drag.id !== e.pointerId) return;
     if (drag.mode === "pan") {
+      if (samePoint(drag.last, point)) return;
       cx += (drag.last.x - point.x) / scale;
       cy += (drag.last.y - point.y) / scale;
       drag.last = point;
@@ -235,9 +303,16 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     }
     if (!drag.stroke) return;
     if (drag.pending) {
-      if (Math.hypot(point.x - drag.pending.x, point.y - drag.pending.y) < 4) {
-        if (!ending) return;
+      const { x, y, path } = drag.pending;
+      if (Math.hypot(point.x - x, point.y - y) < 4) {
+        if (!ending) {
+          if (drag.mode !== "line") queueSegment(drag.pending, at);
+          return;
+        }
         at = drag.start;
+      } else if (path.length) {
+        for (const [from, to] of path) drawSegment(from, to);
+        drag.last = drag.pending.last;
       }
       drag.pending = null;
     }
@@ -245,22 +320,42 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     if (scale < 1 && drag.lastPoint && Math.floor(point.x) === Math.floor(drag.lastPoint.x) &&
         Math.floor(point.y) === Math.floor(drag.lastPoint.y)) return;
     drag.lastPoint = point;
-    at.x = clamp(at.x, 0, frame.width - 1);
-    at.y = clamp(at.y, 0, frame.height - 1);
-    if (drag.last && drag.last.x === at.x && drag.last.y === at.y) return;
+    drawTo(at);
+  }
+
+  function drawTo(at) {
     const line = drag.mode === "line";
-    if (line && drag.last) drag.stroke.reset();
-    const from = line || !drag.last ? drag.start : drag.last;
+    if (line) {
+      at.x = clamp(at.x, 0, frame.width - 1);
+      at.y = clamp(at.y, 0, frame.height - 1);
+    }
+    const previous = drag.last;
+    if (previous && samePoint(previous, at)) return;
+    // Keep the actual pointer sample, even for an entirely invisible segment.
+    drag.last = at;
+    if (line && previous) drag.stroke.reset();
+    drawSegment(line || !previous ? drag.start : previous, at, line ? previous : undefined);
+  }
+
+  function drawSegment(from, at, preview) {
+    if (!inside(frame, from) || !inside(frame, at)) {
+      const clipped = clipSegment(frame, from, at);
+      if (!clipped) return;
+      [from, at] = clipped;
+    }
     drag.stroke.draw(from, at);
+    renderStroke(from, at, preview);
+  }
+
+  function renderStroke(from, at, previous = at) {
     // Reproject complete display rows: erasing a road can reveal another
     // cell in the same screen pixel. Include the previous line preview.
-    let min = Math.min(from.y, at.y, drag.last?.y ?? at.y);
-    let max = Math.max(from.y, at.y, drag.last?.y ?? at.y);
+    let min = Math.min(from.y, at.y, previous.y);
+    let max = Math.max(from.y, at.y, previous.y);
     if (drag.mirrorY) {
       min = Math.min(min, frame.height - 1 - max);
       max = frame.height - 1 - min;
     }
-    drag.last = at;
     const oy = top();
     render(Math.floor(oy + min * scale), Math.floor(oy + max * scale) + 1);
   }
@@ -308,15 +403,17 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     if (config.mode === "pan") {
       drag = { id: e.pointerId, mode: "pan", last: point };
     } else {
-      const at = cell(point);
+      // Any new stroke can reach a row still frozen by the last line preview.
+      const selecting = config.mode === "pick" || config.mode === "anchor";
+      const at = cell(point, !selecting);
       if (!inside(frame, at)) return;
-      if (config.mode === "pick" || config.mode === "anchor") {
+      if (selecting) {
         if (!touch) return pick(at);
         drag = { id: e.pointerId, mode: config.mode, start: at };
         return;
       }
       drag = { mode: config.mode, start: at, id: e.pointerId,
-        pending: touch ? point : null,
+        pending: touch ? { ...point, last: at, path: [] } : null,
         mirrorY: ["y", "both", "point"].includes(config.symmetry),
         stroke: beginStroke(frame, config.color, config.symmetry) };
     }
@@ -332,6 +429,8 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     }
     move(e, true);
     const { stroke, mode, start } = drag;
+    // Refresh the frozen targets even if the last preview was already painted.
+    if (mode === "line" && scale < 1 && drag.last) renderStroke(start, drag.last);
     drag = null;
     release(e.pointerId);
     if (mode === "pick" || mode === "anchor") return pick(start);

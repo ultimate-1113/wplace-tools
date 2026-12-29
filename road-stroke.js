@@ -2,21 +2,45 @@ import { MAX_LENGTH } from "./road-geometry.js";
 
 const bandHeight = 64;
 
+// A single clothoid can cross 45 degrees midway through a diagonal run.
+// Switching the even-width expansion there would widen the whole section.
+function alignDiagonalRuns(points, used) {
+  for (let start = 0; start + 3 < used; start += 3) {
+    let end = start;
+    while (end + 3 < used &&
+      Math.abs(points[end + 3] - points[end]) === Math.abs(points[end + 4] - points[end + 1]))
+      end += 3;
+    if (end === start) continue;
+    // Sample symmetrically around the midpoint, with horizontal winning
+    // a tie, so reversing the path chooses the same axis.
+    const steps = (end - start) / 3;
+    const inset = 3 * Math.max(0, Math.floor(steps / 2) - 1);
+    const vertical = points[start + inset + 2] && points[end - inset + 2];
+    for (let j = start; j <= end; j += 3) points[j + 2] = vertical;
+    start = end;
+  }
+}
+
 // Each call to begin starts an independent centreline (no bridge between ramps).
 export function createStroke(include, overlap, width) {
   const paths = [];
   const even = width % 2 === 0;
   let remaining = 4 * MAX_LENGTH;
 
-  function begin(side = 0) {
+  function begin(side = 0, withAxis = false) {
     // Keep only rounded vertices until the bounds are known. Interpolate
     // straight sections directly into the PNG instead of storing every seed.
-    const path = { points: new Int32Array(32), used: 0, side };
+    const step = withAxis ? 3 : 2;
+    const path = { points: new Int32Array(16 * step), used: 0, side, step };
     paths.push(path);
     let x, y;
-    return (px, py) => {
+    return (px, py, vertical) => {
       const u = Math.round(px), v = Math.round(py);
-      if (x === u && y === v) return;
+      if (x === u && y === v) {
+        // A tie at the axis change must not depend on the first visit.
+        if (withAxis && !vertical) path.points[path.used - 1] = 0;
+        return;
+      }
       include(u, v);
       if (x !== undefined) {
         const steps = Math.max(Math.abs(u - x), Math.abs(v - y));
@@ -33,6 +57,7 @@ export function createStroke(include, overlap, width) {
       y = v;
       path.points[path.used++] = x;
       path.points[path.used++] = y;
+      if (withAxis) path.points[path.used++] = vertical;
     };
   }
 
@@ -71,12 +96,19 @@ export function createStroke(include, overlap, width) {
       }
     }
 
-    for (const { points, used, side } of paths) {
+    for (const { points, used, side, step } of paths) {
       let x = points[0], y = points[1], lastVertical;
-      for (let j = 2; j < used; j += 2) {
+      if (step === 3 && !side) alignDiagonalRuns(points, used);
+      // The inner offset of a tight bend can round to a single pixel.
+      if (used === step) add(x, y, step === 3 && points[2]);
+      for (let j = step; j < used; j += step) {
         const a = x, b = y, dx = points[j] - x, dy = points[j + 1] - y;
         const steps = Math.max(Math.abs(dx), Math.abs(dy));
-        const vertical = Math.abs(dy) > Math.abs(dx);
+        // A single diagonal pixel does not tell us which way to expand an
+        // even width. Use the sampled tangents, symmetrically on reversal.
+        const vertical = step === 3 && Math.abs(dy) === Math.abs(dx)
+          ? Boolean(points[j - step + 2] && points[j + 2])
+          : Math.abs(dy) > Math.abs(dx);
         if (lastVertical === undefined || (even && lastVertical !== vertical))
           add(x, y, vertical);
         lastVertical = vertical;

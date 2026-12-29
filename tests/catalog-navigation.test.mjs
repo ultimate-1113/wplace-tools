@@ -2,16 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
+import { placeTemplate } from "../placement.js";
+import { neutralSource } from "../neutral.js";
+import { LIMIT } from "../template.js";
 
-test("mobile selection reveals the result once; opening a file or draft clears remote actions", async t => {
+async function mockCatalog(t, items) {
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 375, height: 650 }, serviceWorkers: "block" });
   page.setDefaultTimeout(5000);
   const origin = "https://roads.example";
   const url = origin + "/junctionTemplates";
-  const items = Array.from({ length: 12 }, (_, i) => ({ id: String(i).padStart(16, "0"), name: "Road " + i }));
-  const id = items[9].id;
   const sql = readFileSync("migrations/0002_official_roundabout.sql", "utf8");
   const source = sql.slice(sql.indexOf("{"), sql.lastIndexOf("}") + 1);
   const local = JSON.stringify({ ...JSON.parse(source), name: "Draft" });
@@ -25,20 +26,295 @@ test("mobile selection reveals the result once; opening a file or draft clears r
     };
   });
   await page.route("**/*", route => {
-    const { origin: host, pathname } = new URL(route.request().url());
+    const { origin: host, pathname, searchParams } = new URL(route.request().url());
     if (host !== origin) return route.abort();
-    if (pathname === "/junctionTemplates")
-      return route.fulfill({ path: "junctionTemplates.html", contentType: "text/html" });
+    if (pathname === "/junctionTemplates") {
+      const body = readFileSync("junctionTemplates.html", "utf8")
+        .replace("</head>", '<link id="editor-style" href="./editor.css"></head>');
+      return route.fulfill({ body, contentType: "text/html" });
+    }
     if (["/junctionTemplates.js", "/catalog.js", "/moderation.js", "/template-view.js", "/template.js",
-      "/placement.js", "/studio.js", "/utils.js", "/tools.css", "/style.css"].includes(pathname))
+      "/placement.js", "/studio.js", "/utils.js", "/world.js", "/tools.css", "/style.css",
+      "/neutral.js", "/template-id.js", "/palette.js", "/editor.js", "/editor-core.js", "/editor.css",
+      "/editor-io.js", "/editor-panel.js", "/editor-canvas.js", "/editor-png.js"].includes(pathname))
       return route.fulfill({ path: pathname.slice(1) });
     if (pathname === "/menu.js") return route.fulfill({ contentType: "text/javascript", body: "" });
-    if (pathname === "/api/templates") return route.fulfill({ json: items });
+    if (pathname === "/api/templates")
+      return route.fulfill({ json: items.slice(0, Number(searchParams.get("limit"))) });
     if (pathname.startsWith("/api/templates/")) return route.fulfill({ body: source });
     if (pathname === "/api/auth/session") return route.fulfill({ json: { user: { login: "owner" } } });
     if (pathname === "/api/moderation") return route.fulfill({ json: { manage: true } });
     return route.abort();
   });
+  return { page, url, local, errors };
+}
+
+const address = "https://wplace.live/?lat=12.45678&lng=137.55629849677734";
+const unlisted = "0123456789abcdef", listed = "abcdef0123456789";
+
+async function upload(page, text, name = "draft.wplace") {
+  await page.setInputFiles("#upload", { name, mimeType: "application/json", buffer: Buffer.from(text) });
+}
+
+async function localWork(t) {
+  const state = await mockCatalog(t, []);
+  const { page, url, local } = state;
+  const posts = [];
+  await page.route("**/api/templates*", route => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posts.push(route.request());
+    const id = route.request().url().includes("listed=1") ? listed : unlisted;
+    return route.fulfill({ json: { id, url: "/junctionTemplates?id=" + id } });
+  });
+  await page.goto(url);
+  await page.waitForSelector("#moderation strong");
+  await upload(page, local);
+  await page.waitForSelector("#publish:enabled");
+  return { ...state, posts };
+}
+
+test("placement checks final UTF-8 size before moving the editor or replacing the draft", async t => {
+  const { page, local, errors } = await localWork(t);
+  const template = { ...JSON.parse(local), name: "道路", bounds: { north: 1, south: 0, west: 0, east: 1 }, extra: "" };
+  const placed = JSON.stringify(placeTemplate(template, address).template);
+  template.extra = "x".repeat(LIMIT - Buffer.byteLength(placed));
+  await upload(page, JSON.stringify(template));
+  await page.waitForSelector("#publish:enabled");
+  await page.fill("#placement", address);
+  const size = () => page.evaluate(() => new Blob([localStorage.getItem("rc:templateDraft")]).size);
+  assert.equal(await size(), LIMIT);
+  template.extra += "x";
+  await upload(page, JSON.stringify(template));
+  await page.click(".studio summary");
+  await page.waitForSelector(".wp-editor fieldset:enabled");
+  await page.fill("#placement", address);
+  assert.equal(await size(), LIMIT);
+  assert.match(await page.textContent("#message"), /1.5 MB/);
+  await page.fill("#placement", "");
+  assert.equal(await page.isDisabled("[data-id=undo]"), true);
+  assert.equal(await page.locator("#download[href]").count(), 1);
+  assert.deepEqual(errors, []);
+});
+
+test("neutral publication rejects one byte over the limit before POST", async t => {
+  const { page, local, posts } = await localWork(t);
+  const { image } = JSON.parse(local);
+  const template = { schemaVersion: "1", name: "道路", image, bounds: { north: 1, south: 0, west: 0, east: 1 }, colorMetric: "" };
+  const neutral = await neutralSource(JSON.stringify(template));
+  template.colorMetric = "x".repeat(LIMIT + 1 - Buffer.byteLength(neutral));
+  await upload(page, JSON.stringify(template));
+  await page.check("#neutral");
+  await page.click("#publish");
+  await page.waitForSelector("#message:not(:empty), #published[href]");
+  assert.equal(posts.length, 0);
+  assert.match(await page.textContent("#message"), /1.5 MB/);
+  assert.ok(await page.isEnabled("#publish"));
+});
+
+test("Tab commits a typed placement before normal focus traversal, once", async t => {
+  const { page } = await localWork(t);
+  await page.evaluate(() => {
+    const set = Storage.prototype.setItem;
+    window.writes = 0;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "rc:templateDraft") window.writes++;
+      set.call(this, key, value);
+    };
+  });
+  const field = page.locator("#placement");
+  await field.pressSequentially(address);
+  assert.ok(await page.isDisabled("#share"));
+  await field.dispatchEvent("keydown", { key: "Tab", isComposing: true });
+  assert.equal(await page.evaluate(() => window.writes), 0);
+  await field.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "download");
+  assert.equal(await page.evaluate(() => window.writes), 1);
+});
+
+test("failed import and restore keep the preview, undo history and original upload", async t => {
+  const { page, local, posts, errors } = await localWork(t);
+  await page.click(".studio summary");
+  await page.waitForSelector(".wp-editor fieldset:enabled");
+  await page.click("[data-id=cw]");
+  await page.waitForSelector("[data-id=undo]:enabled");
+  const before = await page.getAttribute("#download", "href");
+  await upload(page, "{}", "bad.wplace");
+  await page.waitForSelector("#message:not(:empty)");
+  await page.evaluate(() => localStorage.setItem("rc:templateDraft", "{}"));
+  await page.click(".draft-actions button:first-of-type");
+  assert.equal(await page.getAttribute("#download", "href"), before);
+  assert.equal(await page.locator("#upload").evaluate(node => node.files[0]?.name), "draft.wplace");
+  assert.ok(await page.isVisible("[data-id=undo]:enabled"));
+  await page.click("#publish");
+  await page.waitForSelector("#published[href]");
+  assert.equal(posts[0].postData(), local);
+  assert.deepEqual(errors, []);
+});
+
+for (const action of ["share", "publish"]) {
+  test(action + ": replacing the work while checking the session cancels the unsent POST", async t => {
+    const { page, local, posts } = await localWork(t);
+    const gate = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    await page.route("**/api/auth/session", async route => {
+      started.resolve();
+      await gate.promise;
+      return route.fallback();
+    });
+    const pending = page.evaluate(id => document.getElementById(id).onclick(), action);
+    await started.promise;
+    await upload(page, local, "other.wplace");
+    await page.waitForSelector("#publish:enabled");
+    gate.resolve();
+    await pending;
+    assert.equal(posts.length, 0);
+    assert.equal(await page.locator("#published[href], #shared[href]").count(), 0);
+  });
+}
+
+test("account changes cancel submission, refresh controls and require a fresh click", async t => {
+  const { page, posts } = await localWork(t);
+  let user = { id: "1", login: "other", csrf: "new" };
+  await page.route("**/api/auth/session", route => route.fulfill({ json: { user, oauth: true } }));
+  const click = id => page.evaluate(id => document.getElementById(id).onclick(), id);
+  await click("share");
+  assert.equal(posts.length, 0);
+  assert.equal(await page.textContent("#moderation strong"), "@other");
+  user = { id: "2", login: "other", csrf: "different" };
+  await click("share");
+  assert.equal(posts.length, 0, "a reused login is not proof of identity");
+  user.csrf = "renewed";
+  await click("share");
+  assert.equal(posts[0].headers()["x-csrf-token"], "renewed");
+  user = null;
+  await click("publish");
+  assert.equal(posts.length, 1);
+  assert.equal(await page.locator("#moderation strong").count(), 0);
+  await click("publish");
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].headers()["x-csrf-token"], undefined);
+});
+
+test("a completed POST for an earlier work reports its own link, not the new work's", async t => {
+  const { page, local, errors } = await localWork(t);
+  const started = Promise.withResolvers(), gate = Promise.withResolvers();
+  await page.route("**/api/templates", async route => {
+    started.resolve();
+    await gate.promise;
+    return route.fallback();
+  });
+  const pending = page.evaluate(() => document.getElementById("share").onclick());
+  await started.promise;
+  await upload(page, JSON.stringify({ ...JSON.parse(local), name: "Other" }), "other.wplace");
+  await page.waitForSelector("#publish:enabled");
+  gate.resolve();
+  await pending;
+  const result = page.locator("[data-submission-id]");
+  assert.equal(await result.locator("bdi").textContent(), "Draft");
+  assert.equal(await result.locator("a").getAttribute("href"), "/junctionTemplates?id=" + unlisted);
+  assert.equal(await page.locator("#shared[href]").count(), 0);
+  assert.ok(await page.isEnabled("#share"));
+  assert.deepEqual(errors, []);
+});
+
+test("moderation invalidates only the corresponding link, not the local work", async t => {
+  const { page, posts, errors } = await localWork(t);
+  await page.route("**/api/moderation*", route => route.fulfill({ json: {
+    items: [unlisted, listed].map(id => ({ id, name: id, listed: id === listed, reason: "other", hits: 1 })),
+  } }));
+  page.on("dialog", dialog => dialog.accept());
+  const click = id => page.evaluate(id => document.getElementById(id).onclick(), id);
+  await click("share");
+  await click("publish");
+  await page.getByText("自分の投稿").click();
+  const act = (id, label) => page.locator("#moderation .actions").filter({ hasText: id })
+    .getByRole("button", { name: label }).evaluate(button => button.onclick());
+  await act(unlisted, "対応済み");
+  assert.equal(await page.locator("#published[href], #shared[href]").count(), 2);
+  await act(unlisted, "非公開にする");
+  assert.equal(await page.locator("#shared[href]").count(), 0);
+  assert.equal(await page.textContent("#share"), "共有リンクを発行");
+  assert.equal(await page.locator("#published[href]").count(), 1);
+  await page.route("**/api/templates", route => route.fulfill({
+    status: 409, json: { error: "共有IDまたは再送キーを使用できません" },
+  }));
+  await click("share");
+  assert.match(await page.textContent("#message"), /使用できません/);
+  assert.equal(await page.locator("#shared[href]").count(), 0);
+  await act(listed, "削除する");
+  assert.equal(await page.locator("#published[href]").count(), 0);
+  assert.equal(await page.locator("#download[href]").count(), 1);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(errors, []);
+});
+
+test("hiding the last result clears only its URL and restores the previous catalog page", async t => {
+  const { page, url, local } = await mockCatalog(t, []);
+  let hidden = false;
+  const cursors = [];
+  await page.route("**/api/templates?*", route => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    cursors.push(cursor);
+    const json = cursor ? (hidden ? [] : [{ id: listed, name: "Last" }]) : [{ id: unlisted, name: "First" }];
+    return route.fulfill({ json, headers: cursor || hidden ? {} : { "X-Next-Cursor": "second" } });
+  });
+  await page.goto(url + "?keep=1&id=" + listed + "#here");
+  await page.waitForSelector("#preview");
+  await page.click("#next");
+  await page.waitForSelector("#catalog [aria-current]");
+  await upload(page, local);
+  await page.waitForSelector("#publish:enabled");
+  hidden = true;
+  await page.evaluate(id => document.dispatchEvent(new CustomEvent("template-moderated", {
+    detail: { id, action: "hide" },
+  })), listed);
+  await page.waitForSelector('#catalog[aria-busy="false"]');
+  assert.deepEqual(cursors.slice(-2), ["second", null]);
+  assert.equal(page.url(), url + "?keep=1#here");
+  assert.equal(await page.evaluate(() => navigation.currentEntry.getState().catalog.id), null);
+  assert.equal(await page.locator("#catalog a").textContent(), "First");
+  assert.equal(await page.locator("#download[href]").count(), 1);
+});
+
+test("recent records successful direct public opens only, never a favorites refresh", async t => {
+  const { page, url, local } = await mockCatalog(t, [{ id: listed, name: "Public" }]);
+  await page.route("**/api/templates/*", route => {
+    const id = route.request().url().split("/").at(-1);
+    const headers = id === listed ? { "X-Template-Listed": "1" }
+      : id === unlisted ? { "X-Template-Listed": "0" } : {};
+    return route.fulfill({ body: local, headers });
+  });
+  await page.route("**/api/templates?*", route => {
+    const ids = new URL(route.request().url()).searchParams.get("ids");
+    return route.fulfill({ json: ids?.includes(listed) ? [{ id: listed, name: "Public" }] : [] });
+  });
+  const recent = () => page.evaluate(() => JSON.parse(localStorage.getItem("rc:recent") || "[]"));
+  await page.goto(url + "?id=" + unlisted);
+  await page.waitForSelector("#preview");
+  assert.deepEqual(await recent(), []);
+  await page.goto(url + "?id=0000000000000002");
+  await page.waitForSelector("#preview");
+  assert.deepEqual(await recent(), []);
+  await page.goto(url + "?id=" + listed);
+  await page.waitForSelector("#preview");
+  await page.waitForLoadState("networkidle");
+  assert.deepEqual(await recent(), [listed]);
+  await page.evaluate(id => localStorage.setItem("rc:favorites", JSON.stringify([id])), listed);
+  await page.selectOption("#scope", "favorites");
+  await page.waitForSelector("#catalog a");
+  const order = ["0000000000000001", listed];
+  await page.evaluate(ids => {
+    localStorage.setItem("rc:recent", JSON.stringify(ids));
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, order);
+  await page.waitForSelector('#catalog[aria-busy="false"]');
+  assert.deepEqual(await recent(), order);
+});
+
+test("mobile selection reveals the result once; opening a file or draft clears remote actions", async t => {
+  const items = Array.from({ length: 12 }, (_, i) => ({ id: String(i).padStart(16, "0"), name: "Road " + i }));
+  const id = items[9].id;
+  const { page, url, local, errors } = await mockCatalog(t, items);
   async function check(selected, calls) {
     await page.waitForFunction(expected => document.querySelector('#catalog[aria-busy="false"]') &&
       (document.querySelector("#catalog [aria-current]")?.dataset.id ?? null) === expected &&
@@ -85,5 +361,61 @@ test("mobile selection reveals the result once; opening a file or draft clears r
   assert.equal(await page.locator("#moderation .destructive").count(), 0);
   assert.equal(await page.getByRole("button", { name: "非公開にする" }).count(), 0);
   assert.ok(await page.getByRole("button", { name: "自分の投稿" }).isVisible());
+  assert.deepEqual(errors, []);
+});
+
+test("recent selection follows the promoted row but back and forward restore independent views", async t => {
+  const items = Array.from({ length: 13 }, (_, i) => ({ id: String(i + 1).padStart(16, "0"), name: "Road " + (i + 1) }));
+  const { page, url, errors } = await mockCatalog(t, items);
+  await page.goto(url);
+  await page.evaluate(ids => localStorage.setItem("rc:recent", JSON.stringify(ids)), items.map(item => item.id));
+  await page.selectOption("#scope", "recent");
+  await page.click("#next");
+  const last = page.locator('#catalog a[data-id="' + items[12].id + '"]');
+  await last.waitFor();
+  const view = async () => {
+    await page.waitForSelector('#catalog[aria-busy="false"] a');
+    return page.evaluate(() => {
+      const catalog = document.getElementById("catalog");
+      return [document.getElementById("scope").value, document.getElementById("pageNo").value,
+        catalog.scrollTop, catalog.querySelector("a").dataset.id, catalog.querySelector("[aria-current]")?.dataset.id];
+    });
+  };
+  assert.deepEqual(await view(), ["recent", "2", 0, items[12].id, undefined]);
+  await last.click();
+  await page.waitForSelector("#preview");
+  const selected = ["recent", "1", 0, items[12].id, items[12].id];
+  assert.deepEqual(await view(), selected);
+  await page.goBack();
+  assert.deepEqual(await view(), ["recent", "2", 0, items[11].id, undefined]);
+  await page.goForward();
+  assert.deepEqual(await view(), selected);
+
+  const other = page.locator('#catalog a[data-id="' + items[9].id + '"]');
+  await other.scrollIntoViewIfNeeded();
+  const before = await view();
+  assert.ok(before[2] > 0);
+  await other.click();
+  await page.waitForSelector('#catalog [aria-current][data-id="' + items[9].id + '"]');
+  assert.deepEqual(await view(), ["recent", "1", 0, items[9].id, items[9].id]);
+  await page.goBack();
+  assert.deepEqual((await view()).slice(0, 3), before.slice(0, 3));
+  assert.deepEqual(errors, []);
+});
+
+test("reopening the current recent work follows it to page one without adding history", async t => {
+  const items = Array.from({ length: 13 }, (_, i) => ({ id: String(i + 1).padStart(16, "0"), name: "Road " + (i + 1) }));
+  const { page, url, errors } = await mockCatalog(t, items);
+  await page.goto(url + "?id=" + items[12].id);
+  await page.evaluate(ids => localStorage.setItem("rc:recent", JSON.stringify(ids)), items.map(item => item.id));
+  await page.selectOption("#scope", "recent");
+  await page.click("#next");
+  const before = await page.evaluate(() => history.length);
+  await page.click("#catalog [aria-current]");
+  await page.waitForFunction(() => sessionStorage.calls === "1");
+  assert.equal(await page.inputValue("#scope"), "recent");
+  assert.equal(await page.locator("#pageNo").textContent(), "1");
+  assert.equal(await page.locator("#catalog a").first().getAttribute("aria-current"), "page");
+  assert.equal(await page.evaluate(() => history.length), before);
   assert.deepEqual(errors, []);
 });

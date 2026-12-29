@@ -378,7 +378,8 @@ export function mountEditor(container, template, onChange, setBusy = () => {}) {
   cleanup.move = next => {
     if (busy || !historyState) return false;
     main.cancel();
-    const stats = historyState.current.stats || histogram(frame());
+    // Moving changes only the bounds. The panel already holds the full palette.
+    const stats = colors.stats;
     const moved = { ...frame(), ...rectOf(next) };
     historyState.push(historyEntry(moved, next, stats));
     refresh(stats, false);

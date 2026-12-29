@@ -1,5 +1,5 @@
 import { point } from "../road-geometry.js";
-import { SCALE } from "../utils.js";
+import { SCALE } from "../world.js";
 import { decodeJSON, encodeJSON } from "./encoding.js";
 
 const options = [

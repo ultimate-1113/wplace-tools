@@ -114,14 +114,13 @@ export function server(db, origin, guard) {
       ...pair,
       width: z.number().int().positive().default(5),
       overlap: z.union([z.literal(0), z.literal(1)]).default(1),
-      crossDateline: z.boolean().optional(),
+      crossDateline: z.boolean().describe("日付変更線の経路を選ぶ場合は true で短い方、false で長い方（経度 +180° の端点を含む）").optional(),
     },
     (p) => {
-      const a = point(p.start),
-        b = point(p.end);
+      const segment = core.paintSegment(p.start, p.end);
       return {
-        ...core.paintAmount(a, b, p.width, p.overlap, p.crossDateline),
-        map: [a, b].map(core.summarizeMap),
+        ...segment.amount(p.width, p.overlap, p.crossDateline),
+        map: [segment.p1, segment.p2].map(core.summarizeMap),
       };
     },
   );

@@ -1,4 +1,4 @@
-import { SCALE } from "./utils.js";
+import { SCALE } from "./world.js";
 
 export const LIMIT = 1500000;
 const PNG_PREFIX = "data:image/png;base64,";
@@ -115,7 +115,7 @@ function validPng({ dataUrl, width, height }) {
   return false;
 }
 
-export function parseTemplate(text) {
+export function checkedSource(text) {
   // Each UTF-16 code unit contributes at most three UTF-8 bytes.
   if (
     typeof text !== "string" ||
@@ -123,7 +123,11 @@ export function parseTemplate(text) {
     (text.length * 3 > LIMIT && new TextEncoder().encode(text).length > LIMIT)
   )
     throw Error("アップロード上限は1.5 MBです");
-  const t = JSON.parse(text);
+  return text;
+}
+
+export function parseTemplate(text) {
+  const t = JSON.parse(checkedSource(text));
   if (
     t?.schemaVersion !== "1" ||
     typeof t.name !== "string" ||

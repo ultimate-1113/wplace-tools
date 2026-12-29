@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { crc32, deflateSync } from "node:zlib";
+import { generateRoad } from "../road.js";
 import { catalog, catalogPage, get, share } from "../server/storage.js";
 import { guardSubmission } from "../server/submission.js";
 import { onRequest as templates } from "../functions/api/templates/[[id]].js";
@@ -9,7 +11,7 @@ import { onRequest as auth } from "../functions/api/auth/[action].js";
 import { onRequest as moderation } from "../functions/api/moderation.js";
 import { onRequest as mcp } from "../functions/mcp.js";
 import { submissionHeaders } from "../moderation.js";
-import { LIMIT } from "../template.js";
+import { LIMIT, parseTemplate } from "../template.js";
 
 const origin = "https://roads.example";
 const migrations = new URL("../migrations/", import.meta.url);
@@ -140,6 +142,106 @@ test("PNG requests contain image bytes only and preserve the original download",
   assert.equal(await (await call("templates/" + official)).text(), original);
 });
 
+test("PNG checksums gate REST and MCP submissions, not existing template reads", async t => {
+  const { DB, sql, submit, env, call } = setup(t);
+  const road = generateRoad({
+    kind: "line", start: { x: 100, y: 100 }, end: { x: 104, y: 100 }, width: 1, edge: 0,
+  });
+  const prefix = "data:image/png;base64,";
+  const png = Buffer.from(road.image.dataUrl.slice(prefix.length), "base64");
+  const source = bytes => JSON.stringify({
+    ...road, image: { ...road.image, dataUrl: prefix + bytes.toString("base64").replace(/=+$/, "") },
+  });
+  const broken = Buffer.from(png);
+  broken[broken.indexOf("IDAT") + 4] ^= 1;
+  const body = source(broken);
+  assert.equal(parseTemplate(body).id, road.id);
+  const response = await submit(body);
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /PNG/);
+  const result = await rpc(env, body);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /PNG/);
+  for (const name of ["PLTE", "tRNS"]) {
+    const damaged = Buffer.from(png);
+    damaged[damaged.indexOf(name) + 4] ^= 1;
+    await assert.rejects(share(DB, source(damaged), uuid()), { status: 400 }, name);
+  }
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM template_retries").get().n, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM templates").get().n, 1);
+
+  const id = await share(DB, source(png), uuid());
+  sql.prepare("UPDATE templates SET source=? WHERE id=?").run(body, id);
+  assert.equal(await (await call("templates/" + id)).text(), body);
+  const preview = await call("templates/" + id + "?format=png");
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), broken);
+});
+
+test("REST and MCP reject invalid scanlines even when all checksums match", async t => {
+  const { submit, env, sql, original } = setup(t);
+  const template = JSON.parse(original);
+  const prefix = "data:image/png;base64,";
+  const signature = Buffer.from(template.image.dataUrl.slice(prefix.length), "base64").subarray(0, 8);
+  function chunk(name, bytes) {
+    const out = Buffer.alloc(12 + bytes.length);
+    out.writeUInt32BE(bytes.length);
+    out.write(name, 4);
+    out.set(bytes, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+    return out;
+  }
+  function body(rows, width = 2, height = 1) {
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(width);
+    header.writeUInt32BE(height, 4);
+    header.set([8, 3], 8);
+    const data = Buffer.concat([signature, chunk("IHDR", header), chunk("PLTE", [0,0,0, 1,2,3]),
+      chunk("IDAT", deflateSync(Buffer.from(rows))), chunk("IEND", [])]);
+    template.image = { width, height, dataUrl: prefix + data.toString("base64") };
+    return JSON.stringify(template);
+  }
+  for (const rows of [[0, 0], [0, 0, 0, 0], [5, 1, 0], [1, 1, 1]]) {
+    const source = body(rows);
+    assert.equal(parseTemplate(source).image.width, 2);
+    assert.equal((await submit(source)).status, 400);
+    assert.match((await rpc(env, source)).content[0].text, /PNG/);
+  }
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM template_retries").get().n, 0);
+  assert.equal((await submit(body([1, 1, 255]))).status, 200);
+  assert.equal((await submit(body(Buffer.alloc(2049 * 2049), 2048, 2049))).status, 200);
+});
+
+test("PNG uploads check each IDAT checksum including split and empty chunks", async t => {
+  const { DB, original } = setup(t);
+  const template = JSON.parse(original);
+  const prefix = "data:image/png;base64,";
+  const png = Buffer.from(template.image.dataUrl.slice(prefix.length), "base64");
+  const start = png.indexOf("IDAT") - 4;
+  const end = start + 8 + png.readUInt32BE(start);
+  function idat(data) {
+    const chunk = Buffer.alloc(12 + data.length);
+    chunk.writeUInt32BE(data.length);
+    chunk.write("IDAT", 4);
+    chunk.set(data, 8);
+    chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4);
+    return chunk;
+  }
+  const empty = idat([]), tail = idat(png.subarray(start + 10, end));
+  function source() {
+    const bytes = Buffer.concat([png.subarray(0, start), idat(png.subarray(start + 8, start + 10)),
+      empty, tail, png.subarray(end + 4)]);
+    template.image.dataUrl = prefix + bytes.toString("base64").replace(/=+$/, "");
+    return JSON.stringify(template);
+  }
+  const valid = source();
+  assert.equal(await get(DB, await share(DB, valid, uuid())), valid);
+  for (const chunk of [empty, tail]) {
+    chunk[chunk.length - 1] ^= 1;
+    await assert.rejects(share(DB, source(), uuid()), { status: 400 });
+    chunk[chunk.length - 1] ^= 1;
+  }
+});
+
 test("0008 preserves live limits and single-use tokens, and bounds each cleanup", async t => {
   const { sql } = setup(t, null, db => {
     db.exec(`INSERT INTO submission_limits VALUES
@@ -220,6 +322,10 @@ test("REST preserves UTF-8 byte limits, anonymous flows and direct reads without
   const { id } = await response.json();
   assert.equal(await (await call("templates/" + id)).text(), exact);
   assert.equal((await call("templates/" + id)).headers.get("X-Template-Official"), "0");
+  assert.equal((await call("templates/" + id)).headers.get("X-Template-Listed"), "0");
+  const publicId = (await (await submit(text)).json()).id;
+  assert.equal((await call("templates/" + publicId)).headers.get("X-Template-Listed"), "1");
+  assert.equal((await call("templates/" + official)).headers.get("X-Template-Listed"), "1");
   assert.equal((await call("templates/" + official)).headers.get("X-Template-Official"), "1");
   assert.equal((await submit(exact + " ")).status, 413);
   assert.equal((await submit(text, { "Content-Length": LIMIT + 1 })).status, 413);
@@ -417,6 +523,26 @@ test("OAuth pins HTTPS origin, binds one-use state to a PKCE cookie, and revokes
   const expired = await begin();
   sql.exec("UPDATE login_states SET expires_at=0");
   assert.equal((await call(expired.callback, { headers: { Cookie: expired.cookie } })).status, 403);
+});
+
+test("only authenticated item views include permissions in the uncached session", async t => {
+  const ctx = setup(t);
+  const { call, source, submit } = ctx;
+  const { login } = github(t, ctx);
+  const owner = await login(4);
+  const { id } = await (await submit(source("session"), owner)).json();
+  const read = async (headers, target = id) => {
+    const r = await call("auth/session", { headers: { ...headers, "X-Template-ID": target } });
+    assert.equal(r.headers.get("Cache-Control"), "no-store");
+    return r.json();
+  };
+  const session = await read(owner);
+  assert.equal(session.user.id, "4");
+  assert.deepEqual(session.access, { manage: true, hidden: false, report: true });
+  assert.deepEqual((await read(await login(7))).access, { manage: false, hidden: false, report: true });
+  assert.deepEqual((await read(owner, official)).access, { manage: false, hidden: false, report: false });
+  assert.equal((await read({})).access, undefined);
+  assert.equal((await read(owner, "invalid")).access, undefined);
 });
 
 test("partial challenge configuration blocks submissions, not secure account management", async t => {

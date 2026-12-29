@@ -28,6 +28,49 @@ function normalOffset({ c, s }, d) {
   return { x: Math.sign(d) * dx / 2, y: Math.sign(d) * dy / 2 };
 }
 
+// A densely sampled bend can visit two rows of the same column (or vice
+// versa). Keep only the outer one; stroke.paint adds diagonal overlap on
+// that side too. Group across tangent points, including zero-length straights.
+function parallelBend(draw, d) {
+  let x, y, axis, lastSide, lastX, lastY;
+  function flush() {
+    if (axis !== undefined) draw(x, y, axis);
+  }
+  function sample(px, py, vertical, side) {
+    // Opposite traversal can land a few ulps either side of a half pixel.
+    const u = Math.round(px + 1e-9), v = Math.round(py + 1e-9);
+    // Opposite normals cannot share an outermost sample on reversal.
+    if (axis === vertical && lastSide * side > 0 && (vertical ? y === v : x === u)) {
+      if (side * (vertical ? u - x : v - y) <= 0) return;
+    } else flush();
+    x = u;
+    y = v;
+    axis = vertical;
+    lastSide = side;
+  }
+  function add(px, py, c, s, originalX = px, originalY = py) {
+    const vertical = Math.abs(s) > Math.abs(c) + 1e-12;
+    const side = vertical ? -d * s : d * c;
+    // Sample every integer row/column on the unrounded straight, including
+    // those in the same cells as the tangent points. Bends already have
+    // subpixel steps, so never extrapolate their tangents across the curve.
+    const from = vertical ? lastY : lastX, to = vertical ? originalY : originalX;
+    if (from !== undefined && Math.abs(to - from) > 1) {
+      const sign = Math.sign(to - from);
+      for (let i = Math.ceil(sign * from); i <= sign * to; i++) {
+        const t = i * sign;
+        if (vertical) sample(lastX + (t - lastY) * c / s, t, true, side);
+        else sample(t, lastY + (t - lastX) * s / c, false, side);
+      }
+    }
+    lastX = originalX;
+    lastY = originalY;
+    // Snap only across the road; snapping along it too can extend a cap.
+    sample(vertical ? px : originalX, vertical ? originalY : py, vertical, side);
+  }
+  return { add, flush };
+}
+
 export function route(p, offset, begin) {
   const points = routePoints(p);
   const strict = p.kind === "clothoid";
@@ -84,15 +127,18 @@ export function route(p, offset, begin) {
     return len / used;
   });
 
+  const curved = offset && bends.some(b => b.r);
   for (const d of offset ? [-offset, offset] : [0]) {
-    const draw = begin(d);
+    const draw = begin(d, curved);
+    const bend = curved ? parallelBend(draw, d) : null;
+    const add = bend ? bend.add : draw;
     function shifted(p, dir, along = 0) {
       if (d && !along) {
         const delta = normalOffset(dir, d);
-        draw(p.x + delta.x, p.y + delta.y);
+        add(p.x + delta.x, p.y + delta.y, dir.c, dir.s, p.x - d * dir.s, p.y + d * dir.c);
         return;
       }
-      draw(p.x + along * dir.c - d * dir.s, p.y + along * dir.s + d * dir.c);
+      add(p.x + along * dir.c - d * dir.s, p.y + along * dir.s + d * dir.c, dir.c, dir.s);
     }
     shifted(points[0], segments[0]);
     for (let i = 1; i < segments.length; i++) {
@@ -114,15 +160,23 @@ export function route(p, offset, begin) {
           const h = d ? sign * headingAt((j * total) / steps) : 0;
           const u = scale * local[2 * j] - d * Math.sin(h);
           const v = scale * local[2 * j + 1] + d * Math.cos(h);
-          draw(x + u * a.c - v * a.s, y + u * a.s + v * a.c);
+          const px = x + u * a.c - v * a.s, py = y + u * a.s + v * a.c;
+          if (bend) {
+            const c = Math.cos(h), s = Math.sin(h);
+            add(px, py, a.c * c - a.s * s, a.s * c + a.c * s);
+          } else draw(px, py);
         }
         shifted(vertex, segments[i], setback * scale);
       } else {
         const R = r * scale;
-        arcTo(draw, x - sign * R * a.s, y + sign * R * a.c,
+        const visit = bend
+          ? (px, py, angle) => add(px, py, -sign * Math.sin(angle), sign * Math.cos(angle))
+          : draw;
+        arcTo(visit, x - sign * R * a.s, y + sign * R * a.c,
           R - sign * d, Math.atan2(a.s, a.c) - sign * Math.PI / 2, turn);
       }
     }
     shifted(points.at(-1), segments.at(-1));
+    bend?.flush();
   }
 }

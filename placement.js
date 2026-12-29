@@ -1,4 +1,4 @@
-import { parseWplaceURL, llzToWorldPixel, worldToLatLng, SCALE } from "./utils.js";
+import { parseWplaceURL, llzToWorldPixel, worldToLatLng, SCALE } from "./world.js";
 
 export function placeTemplate(template, input) {
   const url = URL.parse(input);

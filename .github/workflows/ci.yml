@@ -24,8 +24,9 @@ jobs:
         env:
           EDITOR_BROWSER: "1"
           STORAGE_BROWSER: "1"
-      - run: node --test tests/offline.test.mjs
+      - run: node --test tests/*.test.mjs
       - run: npm run build
+      - run: node tests/offline-browser.mjs --traffic
       - run: node tests/i18n-browser.js
       - name: Test Pages and MCP with isolated local D1
         env:
@@ -45,5 +46,6 @@ jobs:
           node tests/browser.mjs
           node tests/offline-browser.mjs
           node tests/studio-browser.mjs
+          node tests/workflows-browser.mjs
       - run: npm audit
         if: ${{ !cancelled() }}

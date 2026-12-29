@@ -1,6 +1,6 @@
-import { MOD_TILE, MOD_CHUNK, SCALE, llzToWorldPixel, worldToLatLng } from "./utils.js";
+import { MOD_TILE, MOD_CHUNK, SCALE, llzToWorldPixel, worldToLatLng } from "./world.js";
 
-const MAX_PIXELS = 4194304;
+export const MAX_PIXELS = 4194304;
 export const MAX_CACHED_COLORS = 4096;
 
 export function checkSize(width, height) {
@@ -366,17 +366,21 @@ export function crop(frame, rect) {
 export function history(initial) {
   const past = [], future = [];
   let current = initial;
-  const cost = ({ entry, changes }) => (changes || entry.frame.pixels).byteLength +
+  const cost = ({ entry, changes, move }) => move ? 0 : (changes || entry.frame.pixels).byteLength +
     entry.template.image.dataUrl.length * 2 + (entry.stats?.colors.byteLength || 0) * 2;
-  function save(changes, snapshot) {
+  function save(changes, snapshot, move) {
+    // A move keeps the live pixels. Holding a reference here would resurrect a
+    // later paint operation if its undo restored a full, independent snapshot.
+    if (move) return { entry: { ...current, frame: { ...current.frame, pixels: undefined } }, move };
     // Patches always apply to the live buffer, even across a full snapshot.
     const entry = changes || snapshot ? { ...current, frame: snapshot } : current;
     return { entry, changes };
   }
   function travel(from, to) {
     if (!from.length) return;
-    const { entry, changes } = from.pop();
-    to.push(save(changes));
+    const { entry, changes, move } = from.pop();
+    to.push(save(changes, undefined, move));
+    if (move) entry.frame.pixels = current.frame.pixels;
     if (changes) {
       entry.frame = current.frame;
       swapPixels(entry.frame.pixels, changes);
@@ -389,7 +393,8 @@ export function history(initial) {
     get canRedo() { return future.length > 0; },
     push(entry, { changes, snapshot } = {}) {
       future.length = 0;
-      past.push(save(changes, snapshot));
+      const move = !changes && !snapshot && current.frame.pixels === entry.frame.pixels;
+      past.push(save(changes, snapshot, move));
       current = entry;
       let bytes = past.reduce((sum, item) => sum + cost(item), 0);
       while (past.length > 32 || bytes > 40 * 1024 * 1024) bytes -= cost(past.shift());

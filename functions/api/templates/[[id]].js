@@ -16,13 +16,14 @@ export async function onRequest({ request, params, env }) {
           headers: nextCursor ? { "X-Next-Cursor": nextCursor } : {},
         });
       }
-      const { source, official } = await getTemplate(env.DB, id);
+      const { source, official, listed } = await getTemplate(env.DB, id);
       if (query.get("format") === "png") return pngResponse(JSON.parse(source).image.dataUrl);
       return new Response(source, {
         headers: {
           "Content-Type": "application/json; charset=utf-8",
           "X-Content-Type-Options": "nosniff",
           "X-Template-Official": String(official),
+          "X-Template-Listed": official || listed ? "1" : "0",
         },
       });
     }

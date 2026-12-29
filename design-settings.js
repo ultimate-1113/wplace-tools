@@ -1,5 +1,5 @@
 import { prepareDrawing, readDrawing } from "./server/road-spec.js";
-import { toPixelCenterURL } from "./utils.js";
+import { toPixelCenterURL } from "./world.js";
 
 export function sharedRoadFields(spec) {
   // Older site links contain URLSearchParams, not an HTTP/MCP JSON spec.
@@ -12,7 +12,7 @@ export function sharedRoadFields(spec) {
   return new URLSearchParams(params);
 }
 
-export function setupDesign(form, readRoadParams, validate, touched) {
+export function setupDesign(form, readRoadParams, validate, fields, earlyEdits) {
   const key = "rc:roadParams";
   const controls = [...form.querySelectorAll("input[name],textarea[name],select[name]")];
   const message = document.getElementById("message");
@@ -30,11 +30,12 @@ export function setupDesign(form, readRoadParams, validate, touched) {
   reset.textContent = "入力をリセット";
   panel.append(share, reset, link);
   form.append(panel);
-  let token = 0;
-  const clearLink = () => {
+  let token = 0, sharedForm;
+  const clearLink = (hash = "") => {
     token++;
     link.hidden = true;
-    if (location.hash.startsWith("#road=")) history.replaceState(null, "", location.pathname);
+    if (hash || location.hash.startsWith("#road="))
+      history.replaceState(history.state, "", location.pathname + location.search + hash);
   };
   const kind = form.elements.kind;
   const draftKey = value => key + ":" + value;
@@ -53,20 +54,27 @@ export function setupDesign(form, readRoadParams, validate, touched) {
   }
   // Keep independent settings for each shape. Save only the active fields,
   // especially when a long list of waypoints is present in a hidden textarea.
-  kind.addEventListener("input", () => {
+  const openedShare = () => sharedForm?.params.get("kind") === kind.value;
+  function loadKind() {
     try {
+      if (openedShare()) return apply(sharedForm.params, false);
       const old = localStorage.getItem(draftKey(kind.value));
       if (old) apply(new URLSearchParams(old), false);
     } catch { /* Invalid or unavailable local storage. */ }
-  });
-  const save = () => {
+  }
+  kind.addEventListener("input", loadKind);
+  const save = switched => {
+    // Switching away and back is not an edit to the local copy.
+    if (switched && openedShare()) return clearLink(sharedForm.hash);
     clearLink();
+    if (openedShare()) sharedForm = undefined;
     try {
       localStorage.setItem(draftKey(kind.value), new URLSearchParams(new FormData(form)).toString());
       if (localStorage.getItem(key) !== kind.value) localStorage.setItem(key, kind.value);
     } catch { /* optional */ }
   };
   reset.onclick = () => {
+    sharedForm = undefined;
     form.reset();
     clearLink();
     try {
@@ -93,7 +101,7 @@ export function setupDesign(form, readRoadParams, validate, touched) {
       share.disabled = false;
     }
   };
-  function restore() {
+  function restore(initial) {
     const shared = location.hash.startsWith("#road=");
     token++;
     try {
@@ -102,20 +110,34 @@ export function setupDesign(form, readRoadParams, validate, touched) {
       // Older versions stored the entire active form under the root key.
       const params = shared ? sharedRoadFields(location.hash.slice(6))
         : new URLSearchParams(saved.includes("=") ? saved : localStorage.getItem(draftKey(saved)) || "");
-      apply(params, true);
+      apply(params, !initial);
+      fields();
+      sharedForm = shared ? { params: new URLSearchParams(new FormData(form)), hash: location.hash } : undefined;
       if (saved.includes("=")) save();
     } catch {
       if (shared) {
-        link.hidden = true;
+        clearLink(openedShare() ? sharedForm.hash : "");
         message.textContent = "作図条件を確認してください";
       }
       return;
     }
-    form.dispatchEvent(new Event("change"));
     link.hidden = true;
   }
-  if (touched) save();
-  else restore();
-  form.addEventListener("input", save);
-  window.addEventListener("hashchange", restore);
+  // Replay each shape once, ending on the last selection. Initial hydration
+  // precedes the reset listener so it cannot discard an already opened image.
+  if (earlyEdits.size) form.reset();
+  restore(true);
+  for (const [shape, edits] of earlyEdits) {
+    if (shape) {
+      kind.value = shape;
+      loadKind();
+    }
+    for (const [control, value] of edits) control.value = value;
+    fields();
+    save(!edits.size);
+  }
+  form.addEventListener("input", event => save(event.target === kind));
+  window.addEventListener("hashchange", event => {
+    if (event.newURL === location.href) restore(false);
+  });
 }

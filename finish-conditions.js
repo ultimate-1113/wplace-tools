@@ -3,9 +3,23 @@ import { formatDateTimeYMDHM, parseDateTimeLocalInput } from "./finish-time.js";
 
 // A local clock reading can occur twice when daylight saving ends.
 const restoredTimes = new WeakMap();
+function localClock(date) {
+  return formatDateTimeYMDHM(date).replaceAll("/", "-").replace(" ", "T");
+}
+
 export function dateTimeValue(field) {
   const saved = restoredTimes.get(field);
-  return saved?.value === field.value ? new Date(saved.utc) : parseDateTimeLocalInput(field.value);
+  if (saved?.value === field.value) return new Date(saved.utc);
+  const date = parseDateTimeLocalInput(field.value);
+  if (!saved || saved.value.slice(0, 10) !== field.value.slice(0, 10)) return date;
+
+  // Only a saved second occurrence differs from the default reading of its own clock.
+  const shiftMs = Date.parse(saved.utc) - parseDateTimeLocalInput(saved.value).getTime();
+  if (shiftMs > 0) {
+    const later = new Date(date.getTime() + shiftMs);
+    if (localClock(later) === field.value) return later;
+  }
+  return date;
 }
 
 function save(id, fields, draft = false) {
@@ -33,7 +47,7 @@ function load(id, fields, params) {
     const date = new Date(utc);
     if (stamps.length !== 1 || !params.get(field.id) || !Number.isFinite(+date) ||
         date.toISOString() !== utc || !utc.endsWith(":00.000Z")) return false;
-    const value = formatDateTimeYMDHM(date).replaceAll("/", "-").replace(" ", "T");
+    const value = localClock(date);
     const copy = field.cloneNode(true);
     copy.value = value;
     if (copy.value !== value) return false;
