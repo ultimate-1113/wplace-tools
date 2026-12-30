@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { inflateSync } from "node:zlib";
 import { generateRoad } from "../road.js";
 import { point } from "../road-geometry.js";
+import { route } from "../road-paths.js";
 import { parseTemplate } from "../template.js";
 import { SCALE, llzToWorldPixel, toWplaceURL, worldToLatLng } from "../utils.js";
 
@@ -110,6 +111,25 @@ test("thin full turns close at every axis, including half-integer parallel radii
       assert.deepEqual(arc.bounds, ring.bounds);
     }
   }
+});
+
+test("thin arcs keep the reflected axis and connect both sides without a full-circle crop", () => {
+  for (const [angle, dx, dy] of [[0, 0, -1], [90, 1, 0], [180, 0, 1], [270, -1, 0]]) {
+    for (const overlap of [0, 1]) for (const radius of [5.5, 50, 50.5, 50.501]) {
+      const p = { kind: "arc", center, radius, overlap, ...thin,
+        startAngle: (angle + 315) % 360, endAngle: angle + 45 };
+      const arc = picture(p);
+      const r = Math.round(radius);
+      assert.equal(arc.pixel(dx * r, dy * r), 1);
+      assert.equal(arc.componentSizes(false, !overlap).length, 1);
+      assert.equal(dx ? arc.image.width : arc.image.height, r - Math.round(radius / Math.SQRT2) + 1);
+    }
+  }
+  const pair = picture({ kind: "arc", center, radius: 50, spacing: 5, ...thin,
+    startAngle: 315, endAngle: 45 });
+  assert.equal(pair.components(), 2);
+  assert.equal(pair.pixel(0, -48), 1);
+  assert.equal(pair.pixel(0, -53), 1);
 });
 
 test("parallel circles retain centre spacing even when the overlapping borders touch", () => {
@@ -256,6 +276,37 @@ test("neighbouring bends fit a shared tangent, with sharp, circular or spiral jo
   assert.notDeepEqual(rounded.image, eased.image);
 });
 
+test("shallow sharp miters keep the pair separated through short and opposite turns", () => {
+  for (const vertical of [false, true]) for (const sign of [-1, 1]) {
+    const pt = (x, y) => vertical ? at(sign * y, x) : at(x, sign * y);
+    for (const tail of [[pt(30, 1)], [pt(1, 0), pt(31, 2)], [pt(10, 1), pt(40, 3)]]) {
+      const points = [pt(-30, -2), center, ...tail];
+      for (const overlap of [0, 1]) for (const edge of [0, 1]) {
+        const p = { kind: "polyline", corner: "sharp", points, width: 6, spacing: 7, edge, overlap };
+        const { componentSizes, pixel, image, bounds } = picture(p);
+        const sizes = componentSizes();
+        assert.equal(sizes.length, 2);
+        if (tail.length === 1 && !overlap) assert.deepEqual(sizes, [378, 378]);
+        const slice = Array.from({ length: 13 }, (_, i) => vertical ? pixel(i - 6, 0) : pixel(0, i - 6));
+        assert.equal(slice.join(""), edge ? "2111120211112" : "1111110111111");
+        const reverse = generateRoad({ ...p, points: [...points].reverse() });
+        assert.deepEqual(reverse.image, image);
+        assert.deepEqual(reverse.bounds, bounds);
+      }
+    }
+  }
+});
+
+test("collinear sharp segments of unequal length agree on a normal spacing tie", () => {
+  const points = [at(-21, -7), center, at(9, 3), at(40, 24)];
+  const p = { kind: "polyline", corner: "sharp", points, width: 9, spacing: 10, edge: 0 };
+  const forward = picture(p);
+  assert.equal(forward.components(), 2);
+  const reversed = generateRoad({ ...p, points: [...points].reverse() });
+  assert.deepEqual(reversed.image, forward.image);
+  assert.deepEqual(reversed.bounds, forward.bounds);
+});
+
 test("opposite sharp turns share a short straight without adding their setbacks", () => {
   const points = [at(-50, 0), center, at(0, 8), at(50, 8)];
   const p = { kind: "polyline", corner: "sharp", points, spacing: 12, width: 3 };
@@ -323,6 +374,30 @@ test("short parallel bends keep the gap through both endpoints in either directi
     }
   }
   assert.deepEqual(contacts, []);
+});
+
+test("long parallel bends emit only the ends of straight runs and preserve the step", () => {
+  for (const vertical of [false, true]) for (const corner of ["arc", "clothoid"]) {
+    const pt = (x, y) => vertical ? at(y, x) : at(x, y);
+    const points = [pt(-15000, 0), center, pt(15000, 1)];
+    const p = { kind: "polyline", points, corner, radius: 50, width: 5, spacing: 8 };
+    for (const order of [points, [...points].reverse()]) {
+      const paths = [];
+      route({ ...p, points: order }, p.spacing / 2, () => {
+        const path = [];
+        paths.push(path);
+        return (x, y, axis) => {
+          assert.equal(axis, vertical);
+          path.push(vertical ? [y - origin, x - origin] : [x - origin, y - origin]);
+        };
+      });
+      if (order !== points) paths.reverse().forEach(path => path.reverse());
+      const [lo, hi] = vertical ? [1, 0] : [0, 1];
+      assert.deepEqual(paths[lo], [[-15000, -4], [7500, -4], [7501, -3], [15000, -3]]);
+      assert.deepEqual(paths[hi], [[-15000, 4], [7499, 4], [7500, 5], [15000, 5]]);
+    }
+    assert.throws(() => generateRoad({ ...p, points: [pt(-16000, 0), center, pt(16000, 1)] }), /作図区間/);
+  }
 });
 
 test("parallel arcs interpolate only straight tangents when changing major axis", () => {
@@ -454,6 +529,47 @@ test("clothoids reach the exact final row or column at tile and world boundaries
   }
 });
 
+test("exact diagonal clothoid tangents keep their width, borders and caps on reversal and translation", () => {
+  for (const sign of [1, -1]) for (const width of [5, 6]) for (const overlap of [0, 1]) {
+    const p = { kind: "clothoid", start: at(-25, -25 * sign), intersection: center,
+      end: at(10, 40 * sign), radius: 10, length: 2, width, edge: 1, overlap };
+    const { pixel, image, rows } = picture(p);
+    if (width === 6 && sign === 1 && !overlap) assert.equal(rows.filter(Boolean).length, 411);
+    assert.equal(pixel(-25, -25 * sign), 1);
+    assert.equal(pixel(10, 40 * sign), 1);
+    for (let x = -20; x <= -10; x++) {
+      const section = Array.from({ length: 13 }, (_, j) => pixel(x, sign * x + j - 6)).join("");
+      const first = 6 - Math.floor(width / 2) - (sign > 0 ? overlap : 0);
+      assert.equal(section, ("0".repeat(first) + "2" + "1".repeat(width - 2 + overlap) + "2").padEnd(13, "0"));
+    }
+    for (const o of [1000, origin, 2 ** 20]) {
+      const start = { x: o - 25, y: o - 25 * sign }, end = { x: o + 10, y: o + 40 * sign };
+      const moved = { ...p, start, intersection: { x: o, y: o }, end };
+      const forward = generateRoad(moved);
+      const reverse = generateRoad({ ...moved, start: end, end: start });
+      assert.deepEqual(forward.image, image);
+      assert.deepEqual(reverse.image, image);
+      assert.deepEqual(reverse.bounds, forward.bounds);
+    }
+  }
+});
+
+test("a diagonal tangent cannot change width on translation even when both directions agree", () => {
+  for (const [ax, ay, bx, by] of [[25, -25, -24, 40], [-34, 34, 10, -40]]) {
+    for (const width of [2, 4, 6, 8]) {
+      const params = o => ({
+        kind: "clothoid", radius: 10, length: 2, width, edge: 1, overlap: 0,
+        start: { x: o + ax, y: o + ay }, intersection: { x: o, y: o },
+        end: { x: o + bx, y: o + by },
+      });
+      const expected = generateRoad(params(origin)).image;
+      const moved = params(4096);
+      assert.deepEqual(generateRoad(moved).image, expected);
+      assert.deepEqual(generateRoad({ ...moved, start: moved.end, end: moved.start }).image, expected);
+    }
+  }
+});
+
 test("clothoids use the steep tangent for diagonal steps of even widths", () => {
   for (const sign of [1, -1]) for (const width of [6, 5]) for (const overlap of [1, 0]) {
     const p = { kind: "clothoid", start: at(-40, 0), intersection: center, end: at(30, sign * 40),
@@ -555,11 +671,26 @@ test("even a single transparent pixel can be an intended trumpet loop", () => {
 });
 
 test("compact trumpet loops are not sealed from an adjacent arm", () => {
-  for (const rotation of [97, 98, 99, 96, 100]) {
+  for (const rotation of [5, 96, 97, 98, 99, 100, 155, 175, 265, 275]) {
     const result = picture({ kind: "trumpet", center, radius: 3, width: 2, edge: 0, armLength: 50, rotation });
     assert.equal(enclosedSpaces(result).length, 4, `rotation ${rotation}`);
     if (rotation === 97) assert.equal(result.rows.filter(Boolean).length, 493);
   }
+});
+
+test("tiny trumpets protect single-pixel central spaces but still seal outer merges", () => {
+  const p = { kind: "trumpet", center, radius: 2.5, width: 2, edge: 0, armLength: 50 };
+  for (const rotation of [11, 71, 72, 73, 74, 100, 101, 123, 169, 170, 199, 200, 201,
+    202, 203, 204, 205, 206, 289, 290, 291, 292, 293, 294, 295, 296]) {
+    const result = picture({ ...p, rotation });
+    assert.equal(enclosedSpaces(result).length, 4, `rotation ${rotation}`);
+    if (rotation === 100) {
+      assert.equal(result.pixel(-1, -3), 0);
+      assert.equal(result.rows.filter(Boolean).length, 460);
+    }
+  }
+  for (const [rotation, x, y] of [[76, -1, -7], [162, 0, -4]])
+    assert.equal(picture({ ...p, rotation }).pixel(x, y), 1);
 });
 
 test("rotated cloverleaf seals isolated bypass pixels without changing the eight loops", () => {

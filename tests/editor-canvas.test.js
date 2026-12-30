@@ -10,7 +10,7 @@ function setup(t, size, mode = "pen", width = 100, height = 100) {
   const template = { image: { dataUrl: "" } };
   const edits = history({ frame, template });
   const config = { mode, color: mode === "erase" ? 0 : red };
-  const commits = [], picks = [], captured = new Set(), handlers = new Map(), pending = new Map();
+  const events = [], commits = [], picks = [], captured = new Set(), handlers = new Map(), pending = new Map();
   const controller = new AbortController();
   let serial = 0, screen, scale, hovered, resized;
   globalThis.ResizeObserver = class {
@@ -32,9 +32,9 @@ function setup(t, size, mode = "pen", width = 100, height = 100) {
     strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
   };
   const canvas = {
-    width: size, height: size,
+    width: size, height: size, clientWidth: size, clientHeight: size,
     getContext: () => ctx,
-    getBoundingClientRect: () => ({ left: 3, top: 7, width: canvas.width, height: canvas.height }),
+    getBoundingClientRect: () => ({ left: 3, top: 7, width: canvas.clientWidth, height: canvas.clientHeight }),
     addEventListener: (name, fn) => handlers.set(name, fn),
     setPointerCapture: id => captured.add(id),
     hasPointerCapture: id => captured.has(id),
@@ -43,7 +43,9 @@ function setup(t, size, mode = "pen", width = 100, height = 100) {
   const view = createView(canvas, controller.signal, {
     tool: () => config,
     pick: at => picks.push(at),
+    onStroke: active => events.push(active),
     commit: (_, patch) => {
+      events.push("commit");
       commits.push(patch);
       edits.push({ frame: edits.current.frame, template }, patch);
     },
@@ -72,22 +74,62 @@ function setup(t, size, mode = "pen", width = 100, height = 100) {
     assert.ok(prevented);
   }
   return {
-    view, config, picks, commits, captured, paint, pointer, wheel,
+    view, config, picks, commits, captured, events, paint, pointer, wheel,
     get frame() { return edits.current.frame; },
     travel(direction) {
       edits[direction]();
       view.show(edits.current.frame);
     },
-    resize(width, height) {
+    resize(width, height, notify = true) {
       canvas.clientWidth = width;
       canvas.clientHeight = height;
-      resized();
+      if (notify) resized();
     },
     pixel: (x, y) => screen.getUint32(4 * (y * canvas.width + x)),
     get scale() { return scale; },
     get hovered() { return hovered; },
   };
 }
+
+test("only drawing starts a stroke; cancellation, no-op and commit each end it once", t => {
+  const c = setup(t, 108);
+  c.pointer("down", 1, 1);
+  for (const mode of ["pan", "pick", "anchor"]) {
+    c.config.mode = mode;
+    c.pointer("down", 10, 10);
+    c.pointer("up", 10, 10);
+  }
+  assert.deepEqual(c.events, []);
+  c.config.mode = "line";
+  c.pointer("down", 10, 10);
+  assert.deepEqual(c.events, [true]);
+  c.pointer("move", 20, 10);
+  c.pointer("cancel", 20, 10);
+  c.pointer("up", 20, 10);
+  assert.deepEqual(c.events, [true, false]);
+  c.pointer("down", 10, 10);
+  c.pointer("up", 20, 10);
+  c.config.mode = "pen";
+  c.pointer("down", 10, 10);
+  c.pointer("up", 10, 10);
+  assert.deepEqual(c.events, [true, false, true, "commit", false, true, false]);
+});
+
+test("a half-cell exit rounds to the same edge pixel on the return trip", t => {
+  const c = setup(t, 108, "erase");
+  c.frame.pixels.fill(blue);
+  c.pointer("down", 88, 39);
+  c.pointer("move", 110, 50);
+  const outward = c.frame.pixels.slice();
+  assert.equal(outward[43 * 100 + 99], 0);
+  c.pointer("up", 88, 39);
+  assert.deepEqual(c.frame.pixels, outward);
+  assert.equal(c.commits[0].changes.length / 2, 16);
+  c.travel("undo");
+  assert.ok(c.frame.pixels.every(p => p === blue));
+  c.travel("redo");
+  assert.deepEqual(c.frame.pixels, outward);
+});
 
 test("leaving and re-entering above the image erases only the two crossings, in one undo", t => {
   const c = setup(t, 408, "erase", 400, 100);
@@ -268,7 +310,70 @@ test("a resize below manual zoom keeps the panned image center", t => {
   assert.deepEqual(c.hovered, { x: 600, y: 50 });
 });
 
+for (const zoom of [2, 5]) test(`a resize at ${zoom * .4}x cancels an eraser even without pointermove`, t => {
+  const c = setup(t, 408, "erase", 1000, 100);
+  c.frame.pixels.fill(blue);
+  c.view.zoom(zoom);
+  c.pointer("down", 100, 203);
+  assert.equal(c.frame.pixels.filter(p => !p).length, 1);
+  c.resize(1008, 408);
+  assert.equal(c.captured.size, 0);
+  c.pointer("up", 100, 203);
+  assert.equal(c.scale, Math.max(1, zoom * .4));
+  assert.ok(c.frame.pixels.every(p => p === blue));
+  assert.equal(c.commits.length, 0);
+  assert.deepEqual(c.events, [true, false]);
+  c.pointer("down", 100, 203);
+  c.resize(1008, 408);
+  c.pointer("up", 100, 203);
+  assert.equal(c.commits[0].changes.length, 2);
+});
+
+test("a pen release before resize notification and hiding a touch preview both roll back", t => {
+  const c = setup(t, 108);
+  c.pointer("down", 54, 54, 1, "pen");
+  c.resize(208, 108, false);
+  c.pointer("up", 54, 54, 1, "pen");
+  assert.ok(!c.frame.pixels.some(Boolean));
+  c.resize(208, 108);
+  c.pointer("down", 104, 54, 2);
+  c.pointer("move", 115, 54, 2);
+  assert.ok(c.frame.pixels.some(Boolean));
+  c.resize(0, 0);
+  c.resize(108, 208);
+  c.pointer("up", 115, 54, 2);
+  assert.deepEqual(c.events, [true, false, true, false]);
+  assert.equal(c.captured.size, 0);
+  assert.ok(!c.frame.pixels.some(Boolean));
+});
+
 for (const repaint of [false, true]) {
+  for (const mode of ["pen", "erase"]) test(`mirrored ${mode} freezes hit targets with repaint=${repaint}`, t => {
+    const c = setup(t, 258, mode, 1000, 1000);
+    c.config.symmetry = "x";
+    const back = 509 * 1000 + 557;
+    if (mode === "erase") {
+      c.frame.pixels[511 * 1000 + 440] = c.frame.pixels[511 * 1000 + 559] = red;
+      c.frame.pixels[back] = blue;
+    }
+    c.paint();
+    c.pointer("down", 114.5, 131.5);
+    if (repaint) c.paint();
+    c.pointer("move", 143.5, 131.5);
+    if (repaint) c.paint();
+    c.pointer("up", 145.5, 133.5);
+    if (mode === "pen") {
+      assert.equal(c.frame.pixels[back], red);
+      return;
+    }
+    assert.equal(c.frame.pixels[back], blue);
+    assert.equal(c.commits[0].changes.length / 2, 2);
+    // Another stroke starting before the next repaint must see the revealed cell.
+    c.pointer("down", 143.5, 131.5);
+    c.pointer("up", 143.5, 131.5);
+    assert.deepEqual(c.commits[1].changes, Uint32Array.of(back, blue));
+  });
+
   for (const mode of ["pen", "erase"]) test(`${mode} from another row targets the line with repaint=${repaint}`, t => {
     const c = setup(t, 258, "line", 1000, 1000);
     const back = 408 * 1000 + 424, front = 411 * 1000 + 425;
@@ -323,9 +428,12 @@ test("resizing during a line preserves hit targets outside its preview", t => {
   c.pointer("down", 7, 6);
   c.pointer("move", 10, 6);
   c.resize(33, 35);
+  assert.equal(c.captured.size, 0);
   c.paint();
   c.pointer("up", 10, 7);
   c.paint();
+  assert.equal(c.commits.length, 0);
+  assert.equal(c.pixel(7, 7), 0);
   assert.equal(c.pixel(7, 17), blue);
   c.config.mode = "pick";
   c.pointer("down", 7, 17);
@@ -458,6 +566,7 @@ test("two touches pinch without drawing; the remaining finger cannot start a str
   c.pointer("down", 39, 54, 1);
   assert.ok(!c.frame.pixels.some(Boolean));
   c.pointer("down", 69, 54, 2);
+  assert.deepEqual(c.events, [true, false]);
   c.pointer("move", 24, 54, 1);
   c.pointer("move", 84, 54, 2);
   assert.equal(c.scale, 2);

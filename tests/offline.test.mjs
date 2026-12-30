@@ -263,6 +263,29 @@ test("version tracks static assets, headers and worker code, not MCP output", as
   }
 });
 
+test("a missing current bundle is repaired only with its pinned public bytes", async t => {
+  await fixture(t);
+  const storage = new Map(), downloads = [];
+  const script = await generate();
+  const sw = worker(script, storage, { downloads });
+  await sw.lifecycle("install");
+  const [cache] = storage.values();
+  const file = bundles[1], url = scope + file;
+  cache.delete(url);
+  downloads.length = 0;
+  assert.equal((await sw.request(file, "cors")).body, file);
+  assert.equal(cache.get(url)?.body, file);
+  assert.equal((await sw.request(file, "cors")).body, file);
+  assert.deepEqual(downloads, [file]);
+  cache.delete(url);
+  const invalid = worker(script, storage, { response: { redirected: true } });
+  await assert.rejects(invalid.request(file, "cors"), /Not a public static response/);
+  assert.equal(cache.has(url), false);
+  await writeFile("dist/" + file, "different release");
+  await assert.rejects(sw.request(file, "cors"), /Integrity mismatch/);
+  assert.equal(cache.has(url), false);
+});
+
 test("only verified HTTP hits and same-scope cache entries avoid network transfers", async t => {
   await fixture(t);
   const storage = new Map(), downloads = [];

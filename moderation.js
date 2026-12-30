@@ -99,6 +99,53 @@ export async function submissionHeaders(listed) {
 
 const reasons = { spam: "スパム", abuse: "不適切な内容", rights: "権利侵害", other: "その他" };
 
+// A suspended tab can miss more than one change. Keep only the latest notice
+// per ID, not a blacklist: a later successful submission can use the same ID.
+const noticeKey = "rc:moderated";
+function validNotice(item) {
+  return typeof item?.id === "string" && /^[\w-]{16}$/.test(item.id) &&
+    (item.action === "hide" || item.action === "delete") && typeof item.token === "string";
+}
+function notices() {
+  try {
+    return JSON.parse(localStorage.getItem(noticeKey) || "[]").filter(validNotice);
+  } catch { return []; }
+}
+const seen = new Set();
+function emit(notice, remote, more = false) {
+  const { id, action, token } = notice;
+  if (seen.has(token)) return;
+  seen.add(token);
+  document.dispatchEvent(new CustomEvent("template-moderated", { detail: { id, action, remote, more } }));
+}
+function syncModeration() {
+  const updates = notices().filter(item => !seen.has(item.token));
+  updates.forEach((item, i) => emit(item, true, i + 1 < updates.length));
+}
+let channel;
+if (typeof window !== "undefined") {
+  for (const { token } of notices()) seen.add(token);
+  window.addEventListener("storage", event => {
+    if (event.key === noticeKey) syncModeration();
+  });
+  // Reconcile before the catalog's own return-to-tab refresh.
+  window.addEventListener("pageshow", syncModeration, true);
+  document.addEventListener("visibilitychange", syncModeration, true);
+  document.addEventListener("template-check", syncModeration);
+  try {
+    channel = new BroadcastChannel(noticeKey);
+    channel.onmessage = ({ data }) => { if (validNotice(data)) emit(data, true); };
+  } catch { /* Storage events still work without BroadcastChannel. */ }
+}
+function notify(id, action) {
+  const notice = { id, action, token: crypto.randomUUID() };
+  try {
+    const recent = notices().filter(item => item.id !== id).slice(-49);
+    localStorage.setItem(noticeKey, JSON.stringify([...recent, notice]));
+  } catch { channel?.postMessage(notice); }
+  emit(notice, false);
+}
+
 export function mountModeration(container, id, opened) {
   const panel = element("section", null, "card moderation");
   const account = element("div", null, "actions");
@@ -136,9 +183,16 @@ export function mountModeration(container, id, opened) {
     return node;
   }
 
-  let generation = 0;
+  let generation = 0, refreshList;
+  document.addEventListener("template-moderated", ({ detail }) => {
+    if (detail?.remote && !detail.more && refreshList) {
+      list.replaceChildren();
+      refreshList();
+    }
+  });
   async function init(config) {
     const active = ++generation;
+    refreshList = undefined;
     const { user } = config;
     account.replaceChildren();
     current.replaceChildren();
@@ -159,10 +213,7 @@ export function mountModeration(container, id, opened) {
         const control = button(label, async () => {
           if (!confirm(target + "\n" + prompt)) return;
           await post(action, target);
-          if (active === generation && selected && target === id && action !== "dismiss")
-            return location.replace("/junctionTemplates");
-          // A late success must not reload away the newly opened local work.
-          document.dispatchEvent(new CustomEvent("template-moderated", { detail: { id: target, action } }));
+          if (action !== "dismiss") notify(target, action);
           if (active !== generation) return;
           list.replaceChildren();
           return refreshList?.();
@@ -175,7 +226,7 @@ export function mountModeration(container, id, opened) {
       add("delete", "削除する", "本文を削除します。元に戻せません。よろしいですか？");
     }
 
-    let revision = 0, refreshList;
+    let revision = 0;
     async function page(view, heading, offset = 0) {
       const ticket = ++revision;
       refreshList = () => page(view, heading, offset);

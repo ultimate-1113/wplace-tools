@@ -10,7 +10,8 @@
   font-size: .87rem;
   color: var(--muted);
 }
-:is(.design-settings, .draft-actions, #pager, .catalog-row) button {
+.templates #output .draft-actions { width: 100%; margin: .9rem 0 0; }
+.retry-settings, :is(.design-settings, .draft-actions, #pager, .catalog-row) button {
   background: var(--tint);
   color: var(--accent);
   border-radius: .5rem;

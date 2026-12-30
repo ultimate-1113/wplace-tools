@@ -65,6 +65,21 @@ test("India overlap uses actual map columns, returns right then left, and preser
   }
 });
 
+test("road map conversion preserves the selected cell at Wplace boundaries", () => {
+  for (const x of [8075, 512050, 1032075, 1372000]) {
+    const site = url({ lat: 0, lng: x * 360 / SCALE - 180 });
+    const maps = wplaceUrlToRoadUrls(site);
+    assert.equal(cell(maps[0])[0], Math.floor(ORIGIN.worldX) + Math.floor(x * MAP_SCALE / SCALE));
+    for (const map of maps) assert.ok(wplaceUrlToRoadUrls(roadUrlToWplaceUrl(map)).includes(map));
+  }
+  for (let x = Math.ceil(west / 25) * 25; x <= east; x += 25) {
+    const map = toPixelCenterURL(x, south);
+    assert.deepEqual(cell(map), [x, south]);
+    const back = wplaceUrlToRoadUrls(roadUrlToWplaceUrl(map));
+    assert.ok(back.some(candidate => cell(candidate)[0] === x), map);
+  }
+});
+
 test("both dateline spellings map to the same column and adjacent cells stay distinct", () => {
   const maps = lng => wplaceUrlToRoadUrls(url({ lat: 0, lng }));
   assert.deepEqual(maps(180), maps(-180));

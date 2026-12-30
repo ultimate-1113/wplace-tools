@@ -51,9 +51,11 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
   link.readOnly = true;
   link.hidden = true;
   link.setAttribute("aria-label", "共有URL");
-  const snapshot = draft => save(form.id, fields, draft);
+  const snapshot = (draft, changed) => save(form.id, fields, draft, changed);
   const hasShareHash = () => location.hash.startsWith("#calc=");
   let calculated;
+  // A broken share still needs a draft restore when history leaves it.
+  let onShare = false;
   let activeShare;
 
   function button(label, onClick) {
@@ -122,6 +124,7 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
   }
 
   function detachShare() {
+    onShare = false;
     activeShare = null;
     if (hasShareHash()) {
       history.replaceState(history.state, "", location.pathname + location.search);
@@ -133,7 +136,9 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
     invalidate();
     detachShare();
     try {
-      localStorage.setItem(key, snapshot(true).toString());
+      const changed = event.type === "change" ? event.target : null;
+      const draft = snapshot(true, changed);
+      localStorage.setItem(key, draft.toString());
     } catch {
       status.textContent = "この端末では入力内容を保存できません。";
     }
@@ -176,9 +181,11 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
     if (!replay) revealResult(result);
   }
 
-  function restore() {
+  function restore(targets = fields) {
     const shared = hasShareHash();
-    const wasShared = !!activeShare;
+    const wasOnShare = onShare;
+    const hadSharedInputs = !!activeShare;
+    onShare = shared;
     activeShare = null;
     let params;
     if (shared) {
@@ -190,9 +197,15 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
         params = null;
       }
     }
-    if (!params || !load(form.id, fields, params)) {
-      if (wasShared) resetInputs();
-      else if (shared) invalidate();
+    const loaded = params && load(form.id, targets, params);
+    if (targets.some((field, i) => field !== fields[i])) {
+      invalidate();
+      detachShare();
+      return;
+    }
+    if (!loaded) {
+      if (hadSharedInputs) resetInputs();
+      else if (shared || wasOnShare) invalidate();
       if (shared) error.textContent = "共有URLの計算条件を復元できませんでした。";
       return;
     }
@@ -212,7 +225,14 @@ export function setupCalculator(form, prefix, calculate, conditions = {}) {
     run();
   });
   window.addEventListener("hashchange", () => {
-    if (activeShare || hasShareHash()) restore();
+    if (onShare || hasShareHash()) restore();
   });
-  restore();
+  // Validate the full snapshot, but restore into a stand-in for any field
+  // edited before the module loaded. Never replay a mixed set of inputs.
+  restore(fields.map(field => {
+    const initial = field.options
+      ? ([...field.options].find(option => option.defaultSelected) ?? field.options[0]).value
+      : field.defaultValue;
+    return field.validity.badInput || field.value !== initial ? field.cloneNode(true) : field;
+  }));
 }

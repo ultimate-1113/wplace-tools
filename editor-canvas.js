@@ -29,17 +29,26 @@ function queueSegment(pending, at) {
 // Both samples can be outside even when the stroke crosses the entire image.
 function clipSegment({ width, height }, a, b) {
   const dx = b.x - a.x, dy = b.y - a.y;
-  let first = 0, last = 1;
+  // Keep exact ratios until projection so a half-cell rounds the same both ways.
+  let first = 0, firstSpan = 1, last = 1, lastSpan = 1;
   function intersect(start, delta, size) {
     if (!delta) return start >= 0 && start < size;
-    const lo = -start / delta, hi = (size - 1 - start) / delta;
-    first = Math.max(first, Math.min(lo, hi));
-    last = Math.min(last, Math.max(lo, hi));
-    return first <= last;
+    const span = Math.abs(delta);
+    const lo = delta > 0 ? -start : start - (size - 1);
+    const hi = lo + size - 1;
+    if (lo * firstSpan > first * span) {
+      first = lo;
+      firstSpan = span;
+    }
+    if (hi * lastSpan < last * span) {
+      last = hi;
+      lastSpan = span;
+    }
+    return first * lastSpan <= last * firstSpan;
   }
   if (!intersect(a.x, dx, width) || !intersect(a.y, dy, height)) return;
-  const at = t => ({ x: a.x + Math.round(dx * t), y: a.y + Math.round(dy * t) });
-  return [at(first), at(last)];
+  const at = (n, d) => ({ x: a.x + Math.round(dx * n / d), y: a.y + Math.round(dy * n / d) });
+  return [at(first, firstSpan), at(last, lastSpan)];
 }
 
 // Division and projection can round to opposite sides of a pixel boundary.
@@ -94,7 +103,7 @@ function paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, first, e
   if (diff) project(diff, true);
 }
 
-export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }) {
+export function createView(canvas, signal, { tool, pick, hover, commit, zoomed, onStroke }) {
   const ctx = canvas.getContext("2d");
   const on = (event, handler) => canvas.addEventListener(event, handler, { signal });
   const touches = new Map();
@@ -104,8 +113,7 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
   const left = () => Math.round(canvas.width / 2 - cx * scale);
   const top = () => Math.round(canvas.height / 2 - cy * scale);
 
-  function position(e) {
-    const rect = canvas.getBoundingClientRect();
+  function position(e, rect = canvas.getBoundingClientRect()) {
     return {
       x: (e.clientX - rect.left) * canvas.width / rect.width,
       y: (e.clientY - rect.top) * canvas.height / rect.height,
@@ -145,19 +153,13 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     buffer ??= ctx.createImageData(w, h);
     const bytes = buffer.data;
     if (scale < 1) {
-      const preview = drag?.mode === "line" && drag.last;
-      if (!sources) {
-        sources = new Int32Array(w * h);
-        if (preview) {
-          // A resize invalidated the frozen targets. Rebuild them from the base.
-          drag.stroke.reset();
-          paintSmall(buffer, sources, frame, diff, marks, ox, oy, scale, 0, h);
-          drag.stroke.draw(drag.start, drag.last);
-        }
+      sources ??= new Int32Array(w * h);
+      // Freeze hit targets, not the preview. Reproject these rows on release.
+      if (drag?.stroke) {
+        drag.firstRow = Math.min(drag.firstRow ?? h, firstRow);
+        drag.endRow = Math.max(drag.endRow ?? 0, endRow);
       }
-      // Draw the line preview without letting it become its own snap target.
-      const targets = preview ? null : sources;
-      paintSmall(buffer, targets, frame, diff, marks, ox, oy, scale, firstRow, endRow);
+      paintSmall(buffer, drag?.stroke ? null : sources, frame, diff, marks, ox, oy, scale, firstRow, endRow);
     } else for (let py = 0, i = 0; py < h; py++) {
       const y = Math.floor((py - oy) / scale);
       for (let px = 0; px < w; px++, i += 4) {
@@ -281,7 +283,13 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
 
   function move(e, ending = false) {
     if (!frame || !scale) return;
-    const point = position(e);
+    const rect = canvas.getBoundingClientRect();
+    // Input can arrive after layout but before ResizeObserver has run.
+    if (drag?.stroke && (rect.width !== drag.rect.width || rect.height !== drag.rect.height)) {
+      cancel();
+      return;
+    }
+    const point = position(e, rect);
     if (touches.has(e.pointerId)) {
       touches.set(e.pointerId, point);
       if (touches.size === 2) {
@@ -316,10 +324,6 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
       }
       drag.pending = null;
     }
-    // A repaint can expose a different cell under a stationary eraser.
-    if (scale < 1 && drag.lastPoint && Math.floor(point.x) === Math.floor(drag.lastPoint.x) &&
-        Math.floor(point.y) === Math.floor(drag.lastPoint.y)) return;
-    drag.lastPoint = point;
     drawTo(at);
   }
 
@@ -369,11 +373,13 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
   }
 
   function discardStroke() {
-    if (drag?.stroke && drag.last) {
-      drag.stroke.reset();
+    const stroke = drag?.stroke;
+    if (stroke && drag.last) {
+      stroke.reset();
       render();
     }
     drag = null;
+    if (stroke) onStroke?.(false);
   }
 
   function cancel() {
@@ -389,7 +395,8 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     if (touches.size ? !touch : drag) return;
     const config = tool();
     if (!config) return;
-    const point = position(e);
+    const rect = canvas.getBoundingClientRect();
+    const point = position(e, rect);
     if (touch) {
       touches.set(e.pointerId, point);
       canvas.setPointerCapture(e.pointerId);
@@ -403,7 +410,7 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
     if (config.mode === "pan") {
       drag = { id: e.pointerId, mode: "pan", last: point };
     } else {
-      // Any new stroke can reach a row still frozen by the last line preview.
+      // Any new stroke can reach a row still frozen by the previous stroke.
       const selecting = config.mode === "pick" || config.mode === "anchor";
       const at = cell(point, !selecting);
       if (!inside(frame, at)) return;
@@ -412,10 +419,11 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
         drag = { id: e.pointerId, mode: config.mode, start: at };
         return;
       }
-      drag = { mode: config.mode, start: at, id: e.pointerId,
+      drag = { mode: config.mode, start: at, id: e.pointerId, rect,
         pending: touch ? { ...point, last: at, path: [] } : null,
         mirrorY: ["y", "both", "point"].includes(config.symmetry),
         stroke: beginStroke(frame, config.color, config.symmetry) };
+      onStroke?.(true);
     }
     if (!touch) canvas.setPointerCapture(e.pointerId);
     move(e);
@@ -428,14 +436,20 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
       return;
     }
     move(e, true);
+    if (!drag) return;
     const { stroke, mode, start } = drag;
-    // Refresh the frozen targets even if the last preview was already painted.
-    if (mode === "line" && scale < 1 && drag.last) renderStroke(start, drag.last);
+    if (drag.firstRow !== undefined) render(drag.firstRow, drag.endRow);
     drag = null;
     release(e.pointerId);
     if (mode === "pick" || mode === "anchor") return pick(start);
-    const patch = stroke?.finish();
-    if (patch) commit(stroke, patch);
+    if (!stroke) return;
+    try {
+      const patch = stroke.finish();
+      if (patch) commit(stroke, patch);
+    } finally {
+      // Let commit take over the draft snapshot before ending the gesture.
+      onStroke?.(false);
+    }
   });
   for (const event of ["pointercancel", "lostpointercapture"])
     on(event, e => {
@@ -449,9 +463,12 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed }
   });
 
   const observer = new ResizeObserver(() => {
-    if (canvas.clientWidth <= 8 || canvas.clientHeight <= 8) return;
-    canvas.width = canvas.clientWidth;
-    canvas.height = canvas.clientHeight;
+    const { clientWidth, clientHeight } = canvas;
+    if (canvas.width === clientWidth && canvas.height === clientHeight) return;
+    cancel();
+    if (clientWidth <= 8 || clientHeight <= 8) return;
+    canvas.width = clientWidth;
+    canvas.height = clientHeight;
     buffer = sources = null;
     update(fitted);
   });

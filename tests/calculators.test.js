@@ -8,6 +8,7 @@ import {
 } from "../utils.js";
 import { calcFinishFromTwoPoints, readIntLike, formatDateTimeYMDHM } from "../finish-time.js";
 import { placeTemplate } from "../placement.js";
+import { rectOf } from "../editor-core.js";
 import { formConditions, restoreConditions } from "../form-tools.js";
 import { dateTimeValue, finishConditions } from "../finish-conditions.js";
 
@@ -139,6 +140,35 @@ test("a representable value immediately below a boundary stays in the previous c
     { chunkX: 0, chunkY: 1, x: 3999, y: 0 });
   assert.deepEqual(toLocal(-0.00000000000001, 999.9999999999999, MOD_TILE),
     { chunkX: -1, chunkY: 0, x: 999, y: 999 });
+});
+
+test("either side of a longitude edge and the center still select the intended cell", () => {
+  for (let x = 0; x < SCALE; x += 25) {
+    const lng = (x / 25 - 40960) * 9 / 2048;
+    if (x) assert.equal(Math.floor(llzToWorldPixel(0, lng - 1e-12).worldX), x - 1);
+    assert.equal(Math.floor(llzToWorldPixel(0, lng + 1e-12).worldX), x);
+    const center = worldToLatLng(x + 0.5, SCALE / 2);
+    assert.equal(Math.floor(llzToWorldPixel(0, center.lng).worldX), x);
+  }
+});
+
+test("Wplace selections, adjacent doubles, center links and placed bounds agree on cells", () => {
+  for (const [lng, x] of [
+    [-178.58056640625003, 8074], [-178.58056640625, 8074], [-178.58056640624997, 8075],
+    [-89.99121093750001, 512049], [-89.9912109375, 512050], [1.41943359375, 1032075],
+  ]) {
+    const url = "https://wplace.live/?lat=0&lng=" + lng;
+    const p = point(url);
+    assert.equal(p.tileX * MOD_TILE + p.tLocalX, x);
+    assert.equal(p.chunkX * MOD_CHUNK + p.cLocalX, x);
+    const center = point(toPixelCenterURL(p.worldX, p.worldY));
+    near(center.worldX, x + 0.5);
+    assert.equal(paintAmount(p, center, 5, 1).dx, 0);
+    const placed = placeTemplate({ image: { width: 1, height: 1 } }, url);
+    assert.equal(placed.x, x);
+    assert.equal(rectOf(placed.template).x, x);
+    assert.equal(Math.floor(point(toPixelCenterURL(x, SCALE / 2)).worldX), x);
+  }
 });
 
 test("center links round-trip even where projecting a cell edge loses precision", () => {

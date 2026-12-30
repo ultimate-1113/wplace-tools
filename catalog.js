@@ -6,7 +6,7 @@ let current = selectedId();
 const nav = window.navigation;
 const pageSize = 12;
 const stacked = () => !matchMedia("(min-width: 54rem)").matches;
-let page = 0, pending, observer, timer, scrollTimer, opened, snapshot, retry;
+let page = 0, pending, observer, timer, scrollTimer, opened, snapshot, retry, recording;
 let starts = [null];
 let local = false, composing = false, query = search.value;
 
@@ -85,6 +85,8 @@ window.addEventListener("storage", event => {
 document.addEventListener("template-moderated", ({ detail }) => {
   if (detail?.action !== "hide" && detail?.action !== "delete") return;
   if (detail.id === current && selectedId() === current) {
+    // Detach the remote controls without disturbing a read, edit or undo stack.
+    document.dispatchEvent(new Event("template-local"));
     try {
       const url = new URL(location.href);
       url.searchParams.delete("id");
@@ -95,7 +97,7 @@ document.addEventListener("template-moderated", ({ detail }) => {
       saveView();
     } catch { /* Never reload away local edits if history is unavailable. */ }
   }
-  loadCatalog(page, catalog.scrollTop);
+  if (!detail.more) loadCatalog(page, catalog.scrollTop);
 });
 
 function readList(key) {
@@ -222,15 +224,18 @@ export function initCatalog(initial) {
   }
   const clicked = current && history.state?.openCatalogId === current;
   const reveal = current && history.state?.revealTemplate === current;
-  const record = current && (!restore || clicked);
-  const recent = record && el("scope").value === "recent";
-  const loaded = loadCatalog(page, restore ? view.scrollTop : 0, recent ? initial : null);
-  if (record && !recent) initial.then(async work => {
-    if (!work?.image) return;
-    // Older responses may lack the listed flag. Only a public row can confirm it.
-    if (!work.official && !work.listed && (work.listed === false || !await loaded)) return;
-    if (!local && current && selectedId() === current) remember(current);
-  });
+  let confirmPublic;
+  if (current && (!restore || clicked)) {
+    // Recording belongs to the opened work, not the cancellable list request.
+    // Only older responses without a listed flag need proof from a public row.
+    const visible = new Promise(resolve => { confirmPublic = resolve; });
+    recording = initial.then(async work => {
+      if (!work?.image) return;
+      if (!work.official && !work.listed && (work.listed === false || !await visible)) return;
+      if (!local && current && selectedId() === current) remember(current);
+    });
+  }
+  const loaded = loadCatalog(page, restore ? view.scrollTop : 0, confirmPublic);
   // Consume the click before awaiting either request, even if the user goes back.
   if (!clicked && !reveal) return;
   try {
@@ -247,7 +252,7 @@ export function initCatalog(initial) {
   });
 }
 
-export async function loadCatalog(targetPage = page, scrollTop = 0, openingRecent = null) {
+export async function loadCatalog(targetPage = page, scrollTop = 0, confirmPublic) {
   pending?.abort();
   retry = undefined;
   observer?.disconnect();
@@ -278,18 +283,25 @@ export async function loadCatalog(targetPage = page, scrollTop = 0, openingRecen
     if (signal.aborted) return;
     if (!ids && targetPage > 0 && !items.length) return loadCatalog(targetPage - 1, scrollTop);
     const includesCurrent = items.some(item => item.id === current);
-    if (openingRecent) {
-      const work = await openingRecent;
+    confirmPublic?.(includesCurrent);
+    if (scope === "recent") {
+      await recording;
       if (signal.aborted) return;
-      if (!local && work?.image && includesCurrent && (work.official || work.listed !== false)) {
-        ids = remember(current) || ids;
+      const latest = readList(scope);
+      if (latest.join() !== ids.join()) {
+        // A promotion only changes order. An eviction changes which rows the
+        // server was asked for, so never cache the old response under new IDs.
+        if (latest.length !== ids.length || latest.some(id => !ids.includes(id)))
+          return loadCatalog(targetPage, scrollTop);
+        ids = latest;
         params.set("ids", ids.join(","));
         key = scope + ":" + params;
+        if (cached) items = cached.slice();
       }
     }
     page = targetPage;
     if (ids) {
-      if (!cached) items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+      if (items !== cached) items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
       snapshot = { key, items };
       page = Math.min(page, Math.max(0, Math.ceil(items.length / pageSize) - 1));
       items = items.slice(page * pageSize);
@@ -316,6 +328,7 @@ export async function loadCatalog(targetPage = page, scrollTop = 0, openingRecen
       el("pager").hidden = true;
     }
   } finally {
+    confirmPublic?.(false);
     if (!signal.aborted) catalog.setAttribute("aria-busy", "false");
   }
 }

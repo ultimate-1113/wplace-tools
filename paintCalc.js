@@ -68,7 +68,7 @@ setupCalculator(form, "URL解析エラー: ", (replay) => {
     `道路幅 = ${roadWidth}\n重ね幅 = ${overlapWidth}`;
   if (wrap === undefined) return;
   const route = { crossDateline: wrap, routeVersion: 2 };
-  // Old readers ignore route flags when the projected cells are close together.
-  if (!wrap && segment.canChoose && !segment.requiresChoice) route.calc = longRouteId;
+  // Older readers put +180 at either edge and ignore route flags on the near side.
+  if (!wrap && segment.canChoose && segment.eastEdge) route.calc = longRouteId;
   return route;
 }, { load: loadPaint });

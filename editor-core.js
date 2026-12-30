@@ -386,6 +386,7 @@ export function history(initial) {
       swapPixels(entry.frame.pixels, changes);
     }
     current = entry;
+    return { move: !!move };
   }
   return {
     get current() { return current; },
@@ -399,7 +400,7 @@ export function history(initial) {
       let bytes = past.reduce((sum, item) => sum + cost(item), 0);
       while (past.length > 32 || bytes > 40 * 1024 * 1024) bytes -= cost(past.shift());
     },
-    undo() { travel(past, future); },
-    redo() { travel(future, past); },
+    undo() { return travel(past, future); },
+    redo() { return travel(future, past); },
   };
 }

@@ -9,6 +9,10 @@ const note = document.getElementById("publishNote");
 let original, position, typing;
 function openTemplate(text, template = parseTemplate(text)) {
   show(text, template);
+  // Keep restore accessible before opening, then put save feedback below the
+  // controls so committing a typed placement on blur can't move the click target.
+  const drafts = document.querySelector(".draft-actions");
+  if (!el("output").contains(drafts)) el("output").querySelector(".actions").after(drafts);
   original = { text, template };
   position = "";
   typing = false;
@@ -146,14 +150,15 @@ publish.onclick = async () => {
   syncPublish();
   const token = version;
   const current = () => selected === entry && version === token;
+  const neutral = el("neutral").checked;
   try {
     let text = entry.text;
-    if (el("neutral").checked) {
+    if (neutral) {
       const { neutralSource } = await import("./neutral.js");
       text = checkedSource(await neutralSource(text));
     }
     if (!current()) return;
-    const url = await submitTemplate(text, entry.key, true, current);
+    const url = await submitTemplate(text, entry.key, true, current, neutral);
     if (!url) return;
     if (current()) {
       published.href = url;

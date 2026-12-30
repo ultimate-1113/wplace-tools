@@ -12,7 +12,7 @@ export function sharedRoadFields(spec) {
   return new URLSearchParams(params);
 }
 
-export function setupDesign(form, readRoadParams, validate, fields, earlyEdits) {
+export function setupDesign(form, { readRoadParams, validate, fields, earlyEdits, clear }) {
   const key = "rc:roadParams";
   const controls = [...form.querySelectorAll("input[name],textarea[name],select[name]")];
   const message = document.getElementById("message");
@@ -76,6 +76,8 @@ export function setupDesign(form, readRoadParams, validate, fields, earlyEdits) 
   reset.onclick = () => {
     sharedForm = undefined;
     form.reset();
+    fields();
+    clear();
     clearLink();
     try {
       localStorage.removeItem(key);
@@ -103,6 +105,7 @@ export function setupDesign(form, readRoadParams, validate, fields, earlyEdits) 
   };
   function restore(initial) {
     const shared = location.hash.startsWith("#road=");
+    if (!initial && !shared && !sharedForm) return;
     token++;
     try {
       // Local drafts keep the exact input, including incomplete URLs.
@@ -118,17 +121,23 @@ export function setupDesign(form, readRoadParams, validate, fields, earlyEdits) 
       if (shared) {
         clearLink(openedShare() ? sharedForm.hash : "");
         message.textContent = "作図条件を確認してください";
+        return;
       }
-      return;
+      // Leaving a share must also work with missing, invalid or denied storage.
+      sharedForm = undefined;
+      if (initial) return;
+      form.reset();
+      fields();
     }
     link.hidden = true;
+    if (!initial) clear(true);
   }
-  // Replay each shape once, ending on the last selection. Initial hydration
-  // precedes the reset listener so it cannot discard an already opened image.
+  // Replay each shape once, ending on the last selection.
   if (earlyEdits.size) form.reset();
   restore(true);
   for (const [shape, edits] of earlyEdits) {
     if (shape) {
+      if (kind.value !== shape) form.reset();
       kind.value = shape;
       loadKind();
     }

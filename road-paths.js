@@ -18,14 +18,35 @@ function routePoints(p) {
 // Snap the separation once, not each half independently: +3.49 and -3.49
 // must not turn a seven-pixel spacing into six. At a shared column (row)
 // the separation is the normal projection divided by |c| (|s|).
-function normalOffset({ c, s }, d) {
+function shortOfSpacing({ c, s }, dx, dy, spacing) {
+  return dy * c - dx * s < spacing * Math.max(Math.abs(c), Math.abs(s));
+}
+
+function normalOffset(dir, d) {
+  const { c, s } = dir;
   const spacing = 2 * Math.abs(d);
   let dx = Math.round(-spacing * s), dy = Math.round(spacing * c);
-  if (dy * c - dx * s < spacing * Math.max(Math.abs(c), Math.abs(s))) {
+  if (shortOfSpacing(dir, dx, dy, spacing)) {
     if (Math.abs(c) >= Math.abs(s)) dy += Math.sign(c);
     else dx -= Math.sign(s);
   }
   return { x: Math.sign(d) * dx / 2, y: Math.sign(d) * dy / 2 };
+}
+
+// At a sharp join the two offsets meet on the bisector. Only widen a
+// rounded pair along a shared minor axis, never across a turn or reversal.
+function sharpPair(a, b, offset) {
+  const vertical = Math.abs(a.s) > Math.abs(a.c);
+  if (vertical !== (Math.abs(b.s) > Math.abs(b.c)) ||
+      (vertical ? a.s * b.s : a.c * b.c) <= 0) return;
+  const scale = offset / (1 + a.c * b.c + a.s * b.s);
+  const x = -(a.s + b.s) * scale, y = (a.c + b.c) * scale;
+  let dx = Math.round(x) - Math.round(-x), dy = Math.round(y) - Math.round(-y);
+  if (shortOfSpacing(a, dx, dy, 2 * offset) || shortOfSpacing(b, dx, dy, 2 * offset)) {
+    if (vertical) dx += Math.sign(x);
+    else dy += Math.sign(y);
+  }
+  return { x: dx / 2, y: dy / 2 };
 }
 
 // A densely sampled bend can visit two rows of the same column (or vice
@@ -33,8 +54,22 @@ function normalOffset({ c, s }, d) {
 // that side too. Group across tangent points, including zero-length straights.
 function parallelBend(draw, d) {
   let x, y, axis, lastSide, lastX, lastY;
-  function flush() {
-    if (axis !== undefined) draw(x, y, axis);
+  let prevX, prevY, prevAxis, run = 0;
+  function flush(final = false) {
+    if (axis === undefined) return;
+    // The stroke interpolates an axis-aligned run exactly. Defer only its
+    // last point, stopping at direction/axis changes and the segment limit.
+    const aligned = axis === prevAxis && (axis ? x === prevX : y === prevY);
+    const step = aligned ? (axis ? y - prevY : x - prevX) : 0;
+    if (run && (step !== Math.sign(run) || Math.abs(run) === MAX_LENGTH)) {
+      draw(prevX, prevY, prevAxis);
+      run = 0;
+    }
+    if (final || Math.abs(step) !== 1) draw(x, y, axis);
+    else run += step;
+    prevX = x;
+    prevY = y;
+    prevAxis = axis;
   }
   function sample(px, py, vertical, side) {
     // Opposite traversal can land a few ulps either side of a half pixel.
@@ -68,7 +103,7 @@ function parallelBend(draw, d) {
     // Snap only across the road; snapping along it too can extend a cap.
     sample(vertical ? px : originalX, vertical ? originalY : py, vertical, side);
   }
-  return { add, flush };
+  return { add, flush: () => flush(true) };
 }
 
 export function route(p, offset, begin) {
@@ -101,10 +136,19 @@ export function route(p, offset, begin) {
     const turn = Math.atan2(a.c * b.s - a.s * b.c, a.c * b.c + a.s * b.s);
     const angle = Math.abs(turn);
     if (angle > Math.PI - 1e-6) throw Error("折り返す地点を調整してください");
-    if (angle < 1e-9 && !strict) continue;
+    if (angle < 1e-9 && !strict) {
+      // Even collinear segments of different lengths can normalize a few
+      // ulps apart. Use both sides of the vertex on a spacing tie.
+      if (!radius && offset)
+        bends[i].pair = normalOffset({ c: (a.c + b.c) / 2, s: (a.s + b.s) / 2 }, offset);
+      continue;
+    }
     const tan = Math.tan(angle / 2);
     if (!radius) {
-      bends[i] = { turn, setback: Math.sign(turn) * offset * tan };
+      bends[i] = {
+        turn, setback: Math.sign(turn) * offset * tan,
+        pair: offset && sharpPair(a, b, offset),
+      };
       continue;
     }
     // Limit integration work by the available tangents, even for a huge requested radius.
@@ -143,9 +187,10 @@ export function route(p, offset, begin) {
     shifted(points[0], segments[0]);
     for (let i = 1; i < segments.length; i++) {
       const vertex = points[i], a = segments[i - 1];
-      const { turn, r, curve, setback } = bends[i];
+      const { turn, r, curve, setback, pair } = bends[i];
       if (!r) {
-        shifted(vertex, a, -Math.sign(d) * setback);
+        if (pair) draw(vertex.x + Math.sign(d) * pair.x, vertex.y + Math.sign(d) * pair.y);
+        else shifted(vertex, a, -Math.sign(d) * setback);
         continue;
       }
       const scale = Math.min(fit[i - 1], fit[i]);

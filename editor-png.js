@@ -46,7 +46,7 @@ function chunk(name, bytes) {
 
 const blockSize = 64 * 1024;
 
-function* indexedRows({ width, height, pixels }, ids, depth, up = false) {
+function* indexedRows({ width, height, pixels }, ids, depth, filter = 0) {
   const stride = 1 + Math.ceil(width * depth / 8);
   const size = stride * height;
   // Transparent pixels, when present, always have index zero.
@@ -57,11 +57,20 @@ function* indexedRows({ width, height, pixels }, ids, depth, up = false) {
     let pos = 0;
     while (pos < rows.length) {
       // A block can start partway through a row. Only real row starts need a filter byte.
-      if ((offset + pos) % stride === 0) rows[pos++] = up ? 2 : 0;
+      if ((offset + pos) % stride === 0) rows[pos++] = filter;
       const count = Math.min(width - i % width, (rows.length - pos) * (8 / depth));
       const start = i, end = i + count;
-      if (up) {
-        // At eight bits each byte is a palette index, including across blocks.
+      // At eight bits each byte is a palette index. Sub resets at rows, not blocks.
+      if (filter === 1) {
+        let left = i % width ? index(pixels[i - 1]) : 0;
+        for (; i < end; i++) {
+          const current = index(pixels[i]);
+          rows[pos++] = current - left;
+          left = current;
+        }
+        continue;
+      }
+      if (filter === 2) {
         for (; i < end; i++)
           rows[pos++] = index(pixels[i]) - (i >= width ? index(pixels[i - width]) : 0);
         continue;
@@ -174,7 +183,9 @@ async function encode(frame, stats, maxBytes) {
     for (let bits = depth; bits <= 8; bits *= 2) {
       compressed = await deflate(indexedRows(frame, ids, bits), limit);
       if (!compressed && bits === 8 && height > 1)
-        compressed = await deflate(indexedRows(frame, ids, bits, true), limit);
+        compressed = await deflate(indexedRows(frame, ids, bits, 2), limit);
+      if (!compressed && bits === 8 && width > 1)
+        compressed = await deflate(indexedRows(frame, ids, bits, 1), limit);
       if (compressed) {
         if (bits !== depth) {
           header[8] = bits;
@@ -267,27 +278,40 @@ function checkChunks(bytes, visit) {
     const end = i + 8 + view.getUint32(i);
     if (crc32(bytes.subarray(i + 4, end)) !== view.getUint32(end))
       throw Error("PNG のデータが破損しています");
-    if (visit) visit(String.fromCharCode(...bytes.subarray(i + 4, i + 8)), bytes.subarray(i + 8, end));
+    visit(String.fromCharCode(...bytes.subarray(i + 4, i + 8)), bytes.subarray(i + 8, end));
     i = end + 4;
   }
 }
 
-function rasterInfo(bytes) {
+function rasterInfo(bytes, { upload = false, metadataOnly = false } = {}) {
   const depth = bytes[24], type = bytes[25], channels = [1, 0, 3, 1, 2, 0, 4][type];
   const bits = channels * depth, max = 2 ** depth - 1;
   const parts = [];
-  let palette, alpha = new Uint8Array();
+  let palette, alpha = new Uint8Array(), seenData = false;
   checkChunks(bytes, (name, data) => {
-    if (name === "PLTE") palette = data;
-    if (name === "tRNS") alpha = data;
-    if (name === "IDAT") parts.push(data);
-    if (name === "acTL") throw Error("アニメーション PNG は編集できません");
+    if (name === "PLTE") {
+      if (upload && alpha.length) throw Error("PNG の透過色が不正です");
+      palette = data;
+    }
+    if (name === "tRNS") {
+      // Older saved templates may contain ambiguous chunks. Reject only new submissions.
+      if (upload && (alpha.length || seenData || !data.length ||
+          (type === 3 && (!palette || data.length > palette.length / 3))))
+        throw Error("PNG の透過色が不正です");
+      alpha = data;
+    }
+    if (name === "IDAT") {
+      seenData = true;
+      if (!metadataOnly) parts.push(data);
+    }
+    if (!metadataOnly && name === "acTL") throw Error("アニメーション PNG は編集できません");
   });
   const key = [];
   if (alpha.length && type !== 3) {
     if ((type !== 0 && type !== 2) || alpha.length !== channels * 2)
       throw Error("PNG の透過色が不正です");
     for (let i = 0; i < alpha.length; i += 2) key.push(alpha[i] * 256 + alpha[i + 1]);
+    if (upload && key.some(value => value > max)) throw Error("PNG の透過色が不正です");
   }
 
   // Each Adam7 pass starts with an empty previous scanline.
@@ -298,14 +322,24 @@ function rasterInfo(bytes) {
   return { depth, type, bits, max, parts, palette, alpha, key, passes };
 }
 
+function invalidIndexBytes(depth, colors) {
+  const invalid = new Uint8Array(256);
+  const mask = (1 << depth) - 1;
+  for (let byte = 0; byte < 256; byte++)
+    for (let shift = 0; shift < 8; shift += depth)
+      if (((byte >>> shift) & mask) >= colors) invalid[byte] = 1;
+  return invalid;
+}
+
 // Only new uploads in the editor's size range need scanline validation.
 // Larger overlays remain shareable without unbounded server-side inflation.
 export async function checkUploadPng({ dataUrl, width, height }) {
   const bytes = pngBytes(dataUrl);
-  if (width * height > MAX_PIXELS) return checkChunks(bytes);
-  const { depth, type, bits, max, parts, palette, passes } = rasterInfo(bytes);
+  const metadataOnly = width * height > MAX_PIXELS;
+  const { depth, type, bits, max, parts, palette, passes } = rasterInfo(bytes, { upload: true, metadataOnly });
+  if (metadataOnly) return;
   const colors = type === 3 ? palette.length / 3 : 0;
-  const checkIndices = colors && colors <= max;
+  const invalid = colors && colors <= max && invalidIndexBytes(depth, colors);
   const reader = new Blob(parts).stream().pipeThrough(new DecompressionStream("deflate")).getReader();
   let block = new Uint8Array(), pos = 0;
   try {
@@ -313,9 +347,10 @@ export async function checkUploadPng({ dataUrl, width, height }) {
       if (x >= width || y >= height) continue;
       const count = Math.ceil((width - x) / dx);
       const length = Math.ceil(count * bits / 8);
+      const lastMask = 255 << (length * 8 - count * bits);
       // Only incomplete palettes need unfiltering. Keep at most two index rows.
-      let row = checkIndices && new Uint8Array(length);
-      let prev = checkIndices && new Uint8Array(length);
+      let row = invalid && new Uint8Array(length);
+      let prev = invalid && new Uint8Array(length);
       for (let line = y; line < height; line += dy) {
         let filter, offset = -1;
         while (offset < length) {
@@ -332,14 +367,16 @@ export async function checkUploadPng({ dataUrl, width, height }) {
             offset = 0;
           }
           const n = Math.min(length - offset, block.length - pos);
-          if (checkIndices) row.set(block.subarray(pos, pos + n), offset);
+          if (invalid) row.set(block.subarray(pos, pos + n), offset);
           offset += n;
           pos += n;
         }
-        if (checkIndices) {
+        if (invalid) {
           unfilter(row, prev, filter, 1);
-          for (let bit = 0; bit < count * depth; bit += depth)
-            if (((row[bit >>> 3] >>> (8 - depth - bit % 8)) & max) >= colors) throw Error();
+          for (let i = 0; i < length - 1; i++)
+            if (invalid[row[i]]) throw Error();
+          // Padding isn't an index, but the next row's filter needs the unmasked byte.
+          if (invalid[row[length - 1] & lastMask]) throw Error();
           [prev, row] = [row, prev];
         }
       }

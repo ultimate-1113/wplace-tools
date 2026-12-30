@@ -189,6 +189,32 @@ test("a one-pixel edit of a staggered 1536px opaque 16-color PNG can retry at 8 
   assert.deepEqual(await readFrame(output), frame);
 });
 
+test("a horizontal 256-color walk fits after a one-pixel edit and mod4000 split using Sub", async () => {
+  const width = 1280, height = 1024, stride = width + 1;
+  const rows = Buffer.alloc(stride * height), random = randomSamples();
+  const palette = Buffer.alloc(3 * 256);
+  for (let i = 0; i < 256; i++) palette.fill(i, 3 * i, 3 * i + 3);
+  for (let y = 0; y < height; y++) {
+    const start = y * stride;
+    rows[start] = 1;
+    rows[start + 1] = random() >>> 24;
+    for (let x = 2; x <= width; x++) rows[start + x] = (random() >>> 27) - 16;
+  }
+  const template = await importPng(png(width, height, 8, 3, 0, rows, [chunk("PLTE", palette)]));
+  const frame = await readFrame(template);
+  frame.x = frame.y = 4000;
+  const parts = await splitFiles(template, frame, 4000, new AbortController().signal, () => {});
+  assert.equal(parts.length, 1);
+  assert.deepEqual(await readFrame(parseTemplate(new TextDecoder().decode(parts[0].bytes))), frame);
+  frame.pixels[0] = 255;
+  const output = await toTemplate(template, frame, histogram(frame));
+  const data = bytes(output), idat = data.indexOf("IDAT");
+  assert.deepEqual([...data.subarray(24, 26)], [8, 3]);
+  assert.equal(inflateSync(data.subarray(idat + 4, idat + 4 + data.readUInt32BE(idat - 4)))[0], 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(output)) <= LIMIT);
+  assert.deepEqual(await readFrame(output), frame);
+});
+
 test("a 256-color vertical fade survives editing and chunk export without changing pixels", async () => {
   const width = 4096, height = 1024, stride = width + 1;
   const rows = Buffer.alloc(stride * height), random = randomSamples();
@@ -265,8 +291,8 @@ test("over-budget compression stops before sending the entire raster", async t =
   const wide = { x: 0, y: 0, width: 2000000, height: 1, pixels: new Uint32Array(2000000) };
   for (let i = 0; i < wide.width; i++) wide.pixels[i] = (i % 256) * 256 + 255;
   await assert.rejects(toTemplate(road, wide, histogram(wide)), /1.5 MB/);
-  assert.equal(attempts.length, 1);
-  assert.ok(attempts[0].bytes > 0 && attempts[0].bytes < wide.width + 1);
+  assert.equal(attempts.length, 2); // Unfiltered, then Sub; Up cannot help a single row.
+  for (const { bytes } of attempts) assert.ok(bytes > 0 && bytes < wide.width + 1);
 });
 
 test("PNG import hands pixels to the first edit only, respecting placement and aborts", async t => {
@@ -363,6 +389,47 @@ test("PNG filters, packed samples, transparency key, 16-bit and Adam7 scan order
   assert.deepEqual(await pixels(png(3, 3, 8, 0, 1, [
     0, 1, 0, 3, 0, 7, 9, 0, 2, 0, 8, 0, 4, 5, 6,
   ])), [1, 2, 3, 4, 5, 6, 7, 8, 9].map(rgba));
+});
+
+async function checkPng(file) {
+  const data = Buffer.from(await file.arrayBuffer());
+  await checkUploadPng({
+    dataUrl: "data:image/png;base64," + data.toString("base64"),
+    width: data.readUInt32BE(16), height: data.readUInt32BE(20),
+  });
+}
+
+test("upload transparency respects color type, sample depth and optional truecolor palette", async () => {
+  const palette = chunk("PLTE", [1, 2, 3]), key = chunk("tRNS", [0, 1, 0, 2, 0, 3]);
+  await checkPng(png(1, 1, 8, 2, 0, [0, 1, 2, 3], [palette, key]));
+  await checkPng(png(1, 1, 16, 0, 0, [0, 1, 0], [chunk("tRNS", [1, 0])]));
+  for (const file of [
+    png(1, 1, 8, 2, 0, [0, 1, 2, 3], [key, palette]),
+    png(1, 1, 8, 2, 0, [0, 1, 2, 3], [key, key]),
+    png(1, 1, 8, 0, 0, [0, 1], [chunk("tRNS", [1])]),
+    png(1, 1, 1, 0, 0, [0, 0], [chunk("tRNS", [0, 2])]),
+    png(1, 1, 8, 6, 0, [0, 1, 2, 3, 255], [key]),
+  ]) await assert.rejects(checkPng(file), /透過色/);
+});
+
+test("indexed uploads validate every packed sample but ignore each pass's padding", async () => {
+  for (const depth of [1, 2, 4, 8]) {
+    const palette = chunk("PLTE", Buffer.alloc(3 * (2 ** depth - 1)));
+    const count = 8 / depth;
+    for (let tail = 1; tail <= count; tail++) {
+      const padding = (1 << (8 - tail * depth)) - 1;
+      const check = (a, b) => checkPng(png(count + tail, 1, depth, 3, 0, [0, a, b], [palette]));
+      await check(0, padding);
+      await assert.rejects(check(2 ** depth - 1, padding), /展開/);
+      await assert.rejects(check(0, (1 << (8 - (tail - 1) * depth)) - 1), /展開/);
+    }
+  }
+  const check = delta => checkPng(png(3, 3, 2, 3, 1, [
+    0, 0x3f, 0, 0x7f, 0, 0x1f, 2, 0x3f, 2, delta, 0, 0x1b,
+  ], [chunk("PLTE", Buffer.alloc(9))]));
+  await check(0x41);
+  // Up adds the previous row's padding too: 0x3f + 0x81 = 0xc0 (index 3).
+  await assert.rejects(check(0x81), /展開/);
 });
 
 test("reject bad PNG signatures, oversized input, invalid chunks and excessive decompression", async () => {

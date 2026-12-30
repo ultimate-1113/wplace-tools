@@ -16,11 +16,12 @@ function lineSteps(a, b) {
 // every subpixel sample would turn a diagonal into alternating axis steps.
 function crossingSampler(draw, entryVertical) {
   let x, y;
-  return (u, v) => {
+  return (u, v, straightAxis) => {
     if (x === undefined) draw(u, v, entryVertical);
     else {
       const dx = u - x, dy = v - y;
-      const vertical = Math.abs(dy) > Math.abs(dx);
+      // Subtracting nearby world coordinates can break a 45-degree tie.
+      const vertical = straightAxis ?? (Math.abs(dy) > Math.abs(dx));
       const a = vertical ? y : x, b = vertical ? v : u;
       const t = Math.ceil(Math.min(a, b));
       if (a !== b && t <= Math.max(a, b)) {
@@ -67,8 +68,8 @@ function transition(params, r, include, width, overlap) {
   const draw = sweep ? crossingSampler(stroke.begin(0, width % 2 === 0), entryVertical) : null;
   const cells = sweep ? null : new Int32Array(3 * (entrySteps + steps + exitSteps + 2));
   let used = 0;
-  function add(px, py, vertical) {
-    if (draw) return draw(px, py);
+  function add(px, py, vertical, straight = false) {
+    if (draw) return draw(px, py, straight ? vertical : undefined);
     const x = Math.round(px),
       y = Math.round(py);
     if (used && cells[used - 3] === x && cells[used - 2] === y) return;
@@ -78,15 +79,16 @@ function transition(params, r, include, width, overlap) {
     include(x, y);
   }
   function line(from, to, count, vertical) {
+    // The interval ending at the exit tangent still belongs to the curve.
     add(from.x, from.y, vertical);
     for (let i = 1; i < count; i++)
       add(
         from.x + ((to.x - from.x) * i) / count,
         from.y + ((to.y - from.y) * i) / count,
-        vertical,
+        vertical, true,
       );
     // Interpolation can stop a fraction short of the final integer crossing.
-    if (count) add(to.x, to.y, vertical);
+    if (count) add(to.x, to.y, vertical, true);
   }
   line(a, start, entrySteps, entryVertical);
   for (let i = 0; i < steps; i++) {
@@ -232,12 +234,19 @@ export function generateRoadWithStats(p) {
       circularPath(p, radius, include),
     );
     const outer = circles.at(-1);
-    if (width === 1 && outer.sweep === 360) {
-      // Reflection rounds the radius before applying its sign. A sampled
-      // bound one pixel short of that axis opens a gap in a thin ring.
-      const axis = Math.round(outer.r);
-      include(outer.center.x - axis, outer.center.y - axis);
-      include(outer.center.x + axis, outer.center.y + axis);
+    if (width === 1) {
+      // Reflection rounds before applying the sign. Include a missing axis
+      // only if both neighbouring samples survive angular clipping; tiny
+      // arcs must keep their original rounded endpoints and crop.
+      const { center, r, start, sweep } = outer;
+      const axis = Math.round(r);
+      const neighbour = Math.round(Math.sqrt(r * r - 1));
+      const margin = Math.atan2(1, neighbour) * 360 / TAU;
+      for (const [angle, dx, dy] of [[0, 0, -axis], [90, axis, 0], [180, 0, axis], [270, -axis, 0]]) {
+        const delta = (angle - start + 360) % 360;
+        if (sweep === 360 || (delta >= margin && sweep - delta >= margin))
+          include(center.x + dx, center.y + dy);
+      }
     }
   } else if (p.kind === "clothoid" && !offset) {
     ({ cells, stroke } = transition(p, number(p.radius, 1, MAX_LENGTH, "半径"), include, width, overlap));

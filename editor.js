@@ -17,7 +17,7 @@ function historyEntry(frame, template, stats) {
   return { frame, template, stats: stats.colors.length <= MAX_CACHED_COLORS ? stats : undefined };
 }
 
-export function mountEditor(container, template, onChange, setBusy = () => {}) {
+export function mountEditor(container, template, onChange, setBusy = () => {}, onStroke = () => {}) {
   mounts.get(container)?.();
   const controller = new AbortController(), { signal } = controller;
   const ui = panel(container), colors = colorPanel(ui);
@@ -40,9 +40,9 @@ export function mountEditor(container, template, onChange, setBusy = () => {}) {
     if (busy || signal.aborted) return;
     busy = true;
     const focused = document.activeElement;
-    setBusy(true);
     main.cancel();
     small.cancel();
+    setBusy(true);
     ui.png.removeAttribute("href");
     ui.parts.inert = true;
     ui.field.disabled = true;
@@ -83,7 +83,7 @@ export function mountEditor(container, template, onChange, setBusy = () => {}) {
   }
 
   const main = createView(ui.canvas, signal, {
-    tool,
+    tool, onStroke,
     pick(at) {
       if (mode === "anchor") {
         ui.ax.value = at.x;
@@ -184,8 +184,9 @@ export function mountEditor(container, template, onChange, setBusy = () => {}) {
     if (!historyState || busy || (direction === "undo" ? !historyState.canUndo : !historyState.canRedo)) return;
     main.cancel();
     const before = frame();
-    historyState[direction]();
-    const stats = historyState.current.stats || histogram(frame());
+    // Pixel patches also reuse the live buffer; only moves preserve its colors.
+    const { move } = historyState[direction]();
+    const stats = move ? colors.stats : historyState.current.stats || histogram(frame());
     refresh(stats, !sameRect(before, frame()) ? true : undefined);
     status("");
     onChange(historyState.current.template, stats);

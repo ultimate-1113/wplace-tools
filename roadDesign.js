@@ -1,11 +1,13 @@
 import "./menu.js";
 import { palette } from "./palette.js";
-import { show, message, invalidate } from "./template-view.js";
+import { show, message, invalidate, readingTemplate } from "./template-view.js";
 import { draftSnapshot, onRestore, saveDraft } from "./studio.js";
 const form = document.getElementById("road");
 const submit = form.querySelector('button[type="submit"]');
 const output = document.getElementById("output");
 let active, validated;
+let independentImage = false;
+output.addEventListener("edited", () => { independentImage = true; });
 
 for (const [name, selected] of [
   ["color", "Yellow"],
@@ -60,18 +62,21 @@ export function readRoadParams() {
 
 function stop() {
   active?.cancel();
+  if (active && !active.validationOnly) readingTemplate(false);
   active = undefined;
   submit.disabled = false;
 }
 
-function clear(status = "") {
+function clear(keepEdits = false) {
   cancelRestore();
   validated = undefined;
   stop();
+  message("");
+  if (keepEdits && independentImage) return;
+  independentImage = false;
   invalidate();
   output.hidden = true;
   document.getElementById("preview").removeAttribute("src");
-  message(status);
 }
 
 function refresh() {
@@ -85,28 +90,44 @@ form.addEventListener("change", refresh);
 const cancelRestore = onRestore(async (text, isCurrent, signal) => {
   stop();
   message("");
-  const [{ parseTemplate }, { countPainted }] = await Promise.all([
-    import("./template.js"), import("./editor-png.js"),
-  ]);
-  if (!isCurrent()) return false;
-  const template = parseTemplate(text);
-  const paintedPx = await countPainted(template, signal);
-  if (!isCurrent()) return false;
-  show(text, template, true, paintedPx);
-  return true;
+  readingTemplate(true);
+  const release = () => readingTemplate(false);
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    const [{ parseTemplate }, { countPainted }] = await Promise.all([
+      import("./template.js"), import("./editor-png.js"),
+    ]);
+    if (!isCurrent()) return false;
+    const template = parseTemplate(text);
+    const paintedPx = await countPainted(template, signal);
+    if (!isCurrent()) return false;
+    show(text, template, true, paintedPx);
+    independentImage = true;
+    return true;
+  } finally {
+    // Aborting releases synchronously; a new job may already hold the lock.
+    if (!signal.aborted) release();
+  }
 });
 
 // Validation runs off the main thread and never replaces an edited preview.
 function generate(params, validationOnly) {
   const signature = JSON.stringify(params);
   if (validationOnly && signature === validated) return true;
-  if (active) return active.done;
-  if (!validationOnly) clear();
+  if (active) {
+    if (active.signature === signature && (validationOnly || !active.validationOnly)) return active.done;
+    stop();
+  }
+  if (!validationOnly) {
+    // Keep the current image and its history until a replacement is ready.
+    cancelRestore();
+    readingTemplate(true);
+  }
   const before = validationOnly ? undefined : draftSnapshot();
   message("作図中…");
   submit.disabled = true;
   const failed = "作図できませんでした。ページを再読み込みしてください。";
-  const job = active = {};
+  const job = active = { signature, validationOnly };
   job.done = new Promise(resolve => {
     let worker;
     job.cancel = () => {
@@ -117,12 +138,14 @@ function generate(params, validationOnly) {
       if (active !== job) return;
       worker?.terminate();
       active = undefined;
+      if (!validationOnly) readingTemplate(false);
       submit.disabled = false;
       let error = data?.error;
       if (!error) {
         try {
           if (!validationOnly) {
             show(data.text, data.template, true, data.paintedPx);
+            independentImage = false;
             saveDraft(data.text, before);
             if (matchMedia("(max-width: 54rem)").matches)
               output.scrollIntoView({ block: "nearest" });
@@ -142,10 +165,10 @@ function generate(params, validationOnly) {
   });
   return job.done;
 }
-// Until the settings module arrives, retain only explicit edits, not the
-// placeholder defaults. An empty shape means the initially opened settings.
+// Only a shared URL can supply the intended shape before settings arrive.
+// With no share, edits belong to the visible shape, not the last saved one.
 const earlyEdits = new Map();
-let earlyKind = "";
+let earlyKind = location.hash.startsWith("#road=") ? "" : form.elements.kind.value;
 function remember({ target }) {
   if (target === form.elements.kind) earlyKind = target.value;
   const edits = earlyEdits.get(earlyKind) || new Map();
@@ -153,13 +176,46 @@ function remember({ target }) {
   earlyEdits.set(earlyKind, edits);
   if (target !== form.elements.kind) edits.set(target, target.value);
 }
+function rememberDrawing() {
+  // A submitted drawing commits even the untouched defaults in its preview.
+  earlyKind = form.elements.kind.value;
+  earlyEdits.delete("");
+  earlyEdits.delete(earlyKind);
+  const edits = new Map();
+  for (const field of form.elements)
+    if (field.name && field.name !== "kind" && field.matches(":enabled")) edits.set(field, field.value);
+  earlyEdits.set(earlyKind, edits);
+}
 form.addEventListener("input", remember);
-import("./design-settings.js").then(({ setupDesign }) => {
+form.addEventListener("submit", rememberDrawing);
+async function loadSettings() {
+  let settings;
+  try {
+    settings = await import("./design-settings.js");
+  } catch {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "retry-settings";
+    button.textContent = "作図設定を再読み込み";
+    function retry() {
+      window.removeEventListener("online", retry);
+      button.remove();
+      loadSettings();
+    }
+    button.onclick = retry;
+    form.append(button);
+    window.addEventListener("online", retry);
+    return;
+  }
   form.removeEventListener("input", remember);
-  setupDesign(form, readRoadParams, params => generate(params, true), fields, earlyEdits);
+  form.removeEventListener("submit", rememberDrawing);
+  settings.setupDesign(form, {
+    readRoadParams, fields, earlyEdits, clear,
+    validate: params => generate(params, true),
+  });
   earlyEdits.clear();
-  form.addEventListener("reset", () => queueMicrotask(refresh));
-});
+}
+loadSettings();
 
 form.onsubmit = (event) => {
   event.preventDefault();

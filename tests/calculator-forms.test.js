@@ -10,7 +10,7 @@ function page(t, id, inputs, extra = {}) {
   const element = () => ({
     children: [], validity: { valid: true },
     get valueAsNumber() { return this.value === "" ? NaN : Number(this.value); },
-    cloneNode: () => ({}),
+    cloneNode() { return { ...this }; },
     addEventListener(name, handler) { this[name] = handler; },
     setAttribute() {}, removeAttribute() {}, focus() {}, select() {},
     append(...children) { this.children.push(...children); },
@@ -77,6 +77,49 @@ function page(t, id, inputs, extra = {}) {
     },
   };
 }
+
+for (const source of ["draft", "share"]) {
+  test(`typing a location before setup wins over a late ${source} without replaying it`, async t => {
+    const urlInput = "https://wplace.live/?lat=35&lng=140";
+    const typed = "https://wplace.live/?lat=10&lng=100";
+    const { get, events, submit, share } = page(t, "coord-form", { urlInput });
+    const shared = location.hash;
+    if (source === "draft") {
+      localStorage.setItem("wplace:calculator:coord-form", new URLSearchParams({ calc: "coord-form", urlInput }));
+      location.hash = "";
+    }
+    Object.assign(get("urlInput"), { defaultValue: "", value: typed });
+    await import("../urlCoordinates.js?early=" + source);
+    assert.equal(get("urlInput").value, typed);
+    assert.equal(get("result").hidden, true);
+    assert.equal(location.hash, "");
+    const pending = new URLSearchParams((await share()).slice(1));
+    assert.equal(pending.get("urlInput"), typed);
+    assert.equal(pending.has("run"), false);
+    submit();
+    assert.match(get("debug").textContent, /lat=10&lng=100/);
+    location.hash = shared;
+    events.hashchange();
+    assert.equal(get("urlInput").value, urlInput);
+    assert.match(get("debug").textContent, /lat=35&lng=140/);
+  });
+}
+
+test("setup merges only untouched controls and never submits a partially edited share", async t => {
+  const inputs = { ...paintInputs(10, 20), roadWidth: "8" };
+  const { get, share } = page(t, "paint-form", inputs);
+  Object.assign(get("startUrlInput"), { defaultValue: "", value: "https://wplace.live/?lat=4" });
+  Object.assign(get("endUrlInput"), { defaultValue: "", value: "" });
+  Object.assign(get("roadWidth"), { defaultValue: "5", value: "5" });
+  Object.assign(get("overlapWidth"), {
+    value: "0", options: [{ value: "0" }, { value: "1", defaultSelected: true }],
+  });
+  await import("../paintCalc.js?early");
+  assert.deepEqual(Object.fromEntries(new URLSearchParams((await share()).slice(1))), {
+    calc: "paint-form", ...inputs, startUrlInput: "https://wplace.live/?lat=4", overlapWidth: "0",
+  });
+  assert.equal(get("result").hidden, true);
+});
 
 test("converter keeps zoom zero in both directions and scrolls only for manual, off-screen mobile results", async t => {
   const { get, window, events, scrolls, submit } = page(t, "convert-form", {
@@ -152,7 +195,8 @@ test("only long routes that the old paint form would silently shorten use a new 
   for (const [from, to, short, px, compatible] of [
     [-179.999, 180, false, 10239970, false], [180, -179.999, false, 10239970, false],
     [-179.999, 180, true, 20, true], [180, -179.999, true, 20, true],
-    [179.999, 180, false, 10239965, true], [180, 179.999, false, 10239965, true],
+    [179.999, 180, false, 10239965, false], [180, 179.999, false, 10239965, false],
+    [179.999, 180, true, 25, true], [180, 179.999, true, 25, true],
     [179.999, -180, false, 10239965, true], [-180, 180, undefined, 0, true],
     [-179.999, -180, undefined, 20, true],
   ]) {
@@ -254,6 +298,7 @@ test("old +180 route conflicts require a manual choice; both new routes replay w
   for (const [from, to, extra, px] of [
     [-179.999, 180, {}, 20], [-179.999, 180, { crossDateline: "true" }, 20],
     [179.999, 180, { crossDateline: "false" }, 10239965], [-180, 180, {}, 0],
+    [180, 179.999, { routeVersion: "2", crossDateline: "false" }, 10239965],
     [179.999, -180, { crossDateline: "true" }, 25],
   ]) {
     location.hash = new URLSearchParams({ calc: "paint-form", ...paintInputs(from, to), ...extra, run: "1" });
@@ -261,6 +306,7 @@ test("old +180 route conflicts require a manual choice; both new routes replay w
     assert.equal(get("result").hidden, false);
     assert.equal(get("requiredPx").textContent, px + " px");
     assert.equal(calls, 0);
+    if (px === 10239965) assert.equal(new URLSearchParams((await share()).slice(1)).get("calc"), "paint-form-v2");
   }
 });
 
@@ -363,6 +409,31 @@ for (const [zone, date, hour, later, earlyUtc, lateUtc] of [
       submit();
       const params = new URLSearchParams((await share()).slice(1));
       assert.equal(params.get("dt2Utc"), new Date(Date.parse(lateUtc + "Z") + 60000).toISOString());
+
+      // Once the observation leaves the repeated interval, the old second
+      // occurrence must not come back when correcting the hour again.
+      const repeated = "#" + params;
+      for (const path of ["calculate", "change", "draft", "share"]) {
+        location.hash = repeated;
+        events.hashchange();
+        edit("dt2", date + "T03:30");
+        if (path === "change") get("finish-form").change({ type: "change", target: get("dt2") });
+        else submit();
+        if (path === "share") {
+          location.hash = await share();
+          events.hashchange();
+        } else if (path === "draft") {
+          location.hash = repeated;
+          events.hashchange();
+          location.hash = "";
+          events.hashchange();
+        }
+        edit("dt2", date + "T" + hour + ":31");
+        submit();
+        assert.match(get("debug").textContent, /2日付間の分数=1\n/, path);
+        const corrected = new URLSearchParams((await share()).slice(1));
+        assert.equal(corrected.get("dt2Utc"), new Date(Date.parse(earlyUtc + "Z") + 60000).toISOString(), path);
+      }
     }
   });
 }
@@ -403,6 +474,52 @@ test("leaving a share restores a usable draft or drops shared fields, result, UR
     assert.equal(params.get("dt2Utc"), "2026-11-01T05:30:00.000Z");
     assert.equal(params.has("run"), false);
   }
+});
+
+test("jumping back past a broken share restores the saved points before the next edit", async t => {
+  const inputs = { ...paintInputs(10, 20), roadWidth: "8" };
+  const { get, events, error } = page(t, "paint-form", paintInputs(30, 40));
+  const shared = location.hash;
+  const key = "wplace:calculator:paint-form";
+  const saved = new URLSearchParams({ calc: "paint-form", ...inputs }).toString();
+  localStorage.setItem(key, saved);
+  location.hash = "";
+  await import("../paintCalc.js?broken-share");
+  location.hash = shared;
+  events.hashchange();
+  assert.equal(get("result").hidden, false);
+  location.hash = "#calc=paint-form&roadWidth=7";
+  events.hashchange();
+  assert.match(error(), /復元/);
+  assert.equal(get("result").hidden, true);
+  assert.equal(localStorage.getItem(key), saved);
+  location.hash = ""; // history.go(-2) fires one hashchange, not two.
+  events.hashchange();
+  assert.equal(error(), "");
+  for (const [id, value] of Object.entries(inputs)) assert.equal(get(id).value, value);
+  get("roadWidth").value = "9";
+  get("paint-form").input({ target: get("roadWidth") });
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(localStorage.getItem(key))),
+    { calc: "paint-form", ...inputs, roadWidth: "9" });
+});
+
+test("a broken share alone does not clear an unsaved form when storage is blocked", async t => {
+  const { get, events, error } = page(t, "paint-form", paintInputs(10, 20));
+  location.hash = "";
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true, get() { throw new Error("denied"); },
+  });
+  await import("../paintCalc.js?broken-denied");
+  const target = get("startUrlInput");
+  target.value = paintInputs(10, 20).startUrlInput;
+  get("paint-form").input({ target });
+  location.hash = "#calc=paint-form";
+  events.hashchange();
+  assert.match(error(), /復元/);
+  location.hash = "";
+  events.hashchange();
+  assert.equal(error(), "");
+  assert.equal(target.value, paintInputs(10, 20).startUrlInput);
 });
 
 test("unrelated hash navigation does not replace unsaved edits with an older draft", async t => {

@@ -22,7 +22,7 @@ class Element extends EventTarget {
 }
 
 let instance = 0;
-async function setup(t, respond) {
+async function setup(t, respond, selected = ids[0]) {
   const elements = {};
   const el = id => elements[id] ??= new Element();
   el("scope").value = "all";
@@ -30,7 +30,7 @@ async function setup(t, respond) {
   const storage = new Map();
   const globals = {
     document, window: new EventTarget(), Option: Element, confirm: () => true,
-    location: { search: "?id=" + ids[0] }, history: { replaceState() {} },
+    location: { search: "?id=" + selected }, history: { replaceState() {} },
     localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
     fetch: async (path, options) => {
       const data = await respond(new URL(path, "https://roads.example"), options);
@@ -45,10 +45,58 @@ async function setup(t, respond) {
       else delete globalThis[key];
     });
   }
-  const { loadCatalog } = await import("../catalog.js?test=" + ++instance);
+  const { initCatalog, loadCatalog } = await import("../catalog.js?test=" + ++instance);
   const local = () => document.dispatchEvent(new Event("template-local"));
-  const mount = opened => mountModeration(el("moderation"), ids[0], opened);
-  return { el, storage, loadCatalog, local, mount };
+  const mount = opened => mountModeration(el("moderation"), selected, opened);
+  return { el, storage, initCatalog, loadCatalog, local, mount };
+}
+
+test("recent: a concurrent eviction refetches once and pages only the newly saved IDs", async t => {
+  const calls = [];
+  const { el, storage, initCatalog } = await setup(t, url => {
+    const requested = url.searchParams.get("ids").split(",");
+    calls.push(requested);
+    return requested.toReversed().map(id => ({ id, name: id }));
+  }, ids[1]);
+  const extra = "0000000000000051";
+  el("scope").value = "recent";
+  storage.set("rc:recent", JSON.stringify(ids));
+  const work = Promise.withResolvers();
+  initCatalog(work.promise);
+  await settled();
+  assert.deepEqual(calls, [ids]);
+  storage.set("rc:recent", JSON.stringify([extra, ...ids.slice(0, -1)]));
+  work.resolve({ image: "data", listed: true });
+  await settled();
+  const expected = [ids[1], extra, ids[0], ...ids.slice(2, -1)];
+  assert.deepEqual(JSON.parse(storage.get("rc:recent")), expected);
+  const displayed = [];
+  for (let i = 0; i < 5; i++) {
+    if (i) await el("next").onclick();
+    displayed.push(...el("catalog").children.map(row => row.children[0].dataset.id));
+  }
+  assert.deepEqual(displayed, expected);
+  assert.deepEqual(calls, [ids, expected]);
+});
+
+for (const listed of [true, false, undefined]) {
+  test("recent: changing scope during the open preserves public-only promotion (" + listed + ")", async t => {
+    const { el, storage, initCatalog } = await setup(t, url =>
+      url.searchParams.has("ids") ? ids.map(id => ({ id, name: id })) : [{ id: ids[3], name: "Other" }]);
+    el("scope").value = "recent";
+    const order = [ids[1], ids[0]];
+    storage.set("rc:recent", JSON.stringify(order));
+    const work = Promise.withResolvers();
+    initCatalog(work.promise);
+    await settled();
+    el("scope").value = "all";
+    el("scope").onchange();
+    await settled();
+    work.resolve({ image: "data", listed });
+    await settled();
+    assert.deepEqual(JSON.parse(storage.get("rc:recent")), listed === false ? order : order.toReversed());
+    assert.equal(el("catalog").children[0].children[0].dataset.id, ids[3]);
+  });
 }
 
 test("public list retries the failed cursor only, not a successful tab return", async t => {

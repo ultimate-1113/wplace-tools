@@ -148,6 +148,16 @@ async function pinnedAsset(url, digest, type) {
   }
 }
 
+async function repairBundle(key) {
+  // Reuse install-time integrity and response checks, never a credentialed request.
+  const response = await asset(key, entries.get(key));
+  try {
+    const cache = await caches.open(cacheName);
+    await cache.put(key, response.clone());
+  } catch { /* A full or unavailable cache must not block online use. */ }
+  return response;
+}
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET" || request.headers.has("Range") || request.headers.has("Authorization"))
@@ -185,5 +195,6 @@ self.addEventListener("fetch", (event) => {
         if (!shell) throw error;
         return shell;
       })
-    : cached().then(response => response || fetch(request)));
+    : cached().then(response => response ||
+        (key.startsWith(scope + "assets/") ? repairBundle(key) : fetch(request))));
 });

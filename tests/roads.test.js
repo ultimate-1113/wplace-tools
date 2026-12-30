@@ -217,6 +217,14 @@ test("thin arcs crossing north keep a missing start or end pixel", () => {
   ]);
 });
 
+test("a reflected thin arc checks the actual crop against world and area limits", () => {
+  const p = { kind: "arc", center, radius: 50.5, width: 1, startAngle: 315, endAngle: 45 };
+  assert.equal(generateRoad({ ...p, center: { x: 36, y: 51 } }).image.height, 16);
+  assert.throws(() => generateRoad({ ...p, center: { x: 36, y: 50 } }), /世界/);
+  assert.throws(() => generateRoad({ ...p, radius: 3180.5 }), /範囲/);
+  checkPixels({ ...p, startAngle: 359.9, endAngle: 0.1 }, 0, -50, ["#"]);
+});
+
 test("rounding does not turn tiny sweeps into circles or drop a two-pixel endpoint", () => {
   const p = { kind: "arc", center, radius: 10, width: 1, edge: 0, overlap: 0 };
   assert.deepEqual(

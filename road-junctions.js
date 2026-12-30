@@ -81,7 +81,10 @@ function sealMerges(rows, w, h, cx, cy, angle, r, width, edge, bypass = 0) {
       return along > 2 * r + width + 1 && along < bypass && across <= width &&
         Math.abs(Math.hypot(bypass - along, bypass - across) - bypass) <= width;
     }
-    return Math.abs(u) > r && Math.abs(v) <= width || v > r && Math.abs(u) <= width;
+    // Keep the half-pixel margin of the central ramps out of the merge.
+    // On a compact trumpet a whole loop can be just one rounded pixel.
+    return Math.abs(u) > r + 0.5 && Math.abs(v) <= width ||
+      v > r + 0.5 && Math.abs(u) <= width;
   }
   const pending = new Int32Array(bypass ? 1 : width);
   // Only bound the search origins. A gap reaching past the merge area

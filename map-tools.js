@@ -113,7 +113,7 @@ function measurePaint(p1, p2, eastEdge = false) {
   const legacyChoice = eastEdge && raw < SCALE / 2;
   const canChoose = requiresChoice || (legacyChoice && raw > 0);
   return {
-    p1, p2, requiresChoice, legacyChoice, canChoose,
+    p1, p2, requiresChoice, legacyChoice, canChoose, eastEdge,
     amount(width, overlap, wrap) {
       if (requiresChoice && typeof wrap !== 'boolean') throw new Error('日付変更線を跨ぐか指定してください');
       const dx = canChoose && wrap === false ? SCALE - short : short;

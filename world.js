@@ -3,6 +3,8 @@ const MOD_CHUNK = 4000;   // チャンク（mod4000）
 const MOD_TILE  = 1000;   // タイル（mod1000）
 const ZOOM_BASE = 9;      // 内部座標系固定ズーム（wplace仕様）
 const SCALE     = MOD_CHUNK * Math.pow(2, ZOOM_BASE); // = 4000 * 2^9 = 2048000
+const HALF_WORLD_METERS = Math.PI * 6378137;
+const METERS_PER_PIXEL = 2 * HALF_WORLD_METERS / SCALE;
 // template.js と同じく、外周を小数8桁に丸めた座標も受け付ける。
 const MAX_LAT = /* @__PURE__ */ Number(worldToLatLng(0, 0).lat.toFixed(8));
 
@@ -55,10 +57,12 @@ function llzToWorldPixel(lat, lng) {
   checkLatLng(lat, lng);
   // ±180° は同じ子午線。投影誤差で南北端や東端直前が隣のタイルに出ないようにする。
   const inside = v => v >= SCALE ? SCALE - SCALE * Number.EPSILON : Math.max(0, v);
-  const sinLat = Math.sin((lat * Math.PI) / 180);
-  const worldX = lng === 180 ? 0 : inside(((lng + 180) / 360) * SCALE);
-  const worldY = inside(
-    (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * SCALE);
+  // Match Wplace's meter projection before flooring. Algebraically equivalent
+  // formulas can select the adjacent cell at an exact edge (see the live checks).
+  const east = lng / 180 * HALF_WORLD_METERS;
+  const north = Math.log(Math.tan((90 + lat) * Math.PI / 360)) / (Math.PI / 180) * HALF_WORLD_METERS / 180;
+  const worldX = lng === 180 ? 0 : inside((HALF_WORLD_METERS + east) / METERS_PER_PIXEL);
+  const worldY = inside((HALF_WORLD_METERS - north) / METERS_PER_PIXEL);
 
   const chunk = toLocal(worldX, worldY, MOD_CHUNK);
   const tile  = toLocal(worldX, worldY, MOD_TILE);

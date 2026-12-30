@@ -22,12 +22,19 @@ export function dateTimeValue(field) {
   return date;
 }
 
-function save(id, fields, draft = false) {
+function save(id, fields, draft = false, changed) {
   const params = formConditions(id, fields);
   const dates = fields.filter(field => field.type === "datetime-local" && field.value);
   try {
     const stamps = dates.map(field => dateTimeValue(field).toISOString());
     dates.forEach((field, i) => params.set(field.id + "Utc", stamps[i]));
+    // Commit on change, calculation or sharing, not intermediate keystrokes.
+    for (const field of fields) {
+      if (!restoredTimes.has(field) || (draft && field !== changed)) continue;
+      const utc = params.get(field.id + "Utc");
+      if (utc) restoredTimes.set(field, { value: field.value, utc });
+      else restoredTimes.delete(field);
+    }
   } catch (err) {
     // Keep even incomplete local drafts, but never share a mixture of time bases.
     if (!draft) throw err;

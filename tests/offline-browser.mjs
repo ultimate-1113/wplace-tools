@@ -102,6 +102,22 @@ async function measureTraffic() {
     await page.goto(origin.href + "#local");
     await page.waitForFunction(() => !!navigator.serviceWorker.controller);
     const first = report("cold home + install");
+    // Losing one lazy asset should not require a new version of the site.
+    const style = first.find(path => /^assets\/editor-.*\.css$/.test(path));
+    assert.ok(style);
+    const repaired = await page.evaluate(async path => {
+      const [name] = await caches.keys();
+      const cache = await caches.open(name);
+      if (!await cache.delete(path)) throw Error("No cached editor stylesheet");
+      const response = await fetch(path);
+      return [await response.text(), await (await cache.match(path))?.text()];
+    }, style);
+    assert.equal(repaired[0], await readFile("dist/" + style, "utf8"));
+    assert.equal(repaired[1], repaired[0]);
+    await page.context().setOffline(true);
+    assert.equal(await page.evaluate(async path => (await fetch(path)).text(), style), repaired[0]);
+    await page.context().setOffline(false);
+    assert.ok(report("single bundle repair").every(path => path === style));
     const update = async label => {
       await buildOffline();
       await page.evaluate(async () => {

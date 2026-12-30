@@ -1,6 +1,7 @@
 import {
   McpServer,
   createMcpHandler,
+  ResourceNotFoundError,
   ResourceTemplate,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
@@ -11,10 +12,16 @@ import { identifyDrawing } from "../template-id.js";
 import { prepareDrawing, readDrawing } from "../server/road-spec.js";
 import { palette } from "../palette.js";
 import { catalogPage, get, share } from "../server/storage.js";
-import { LIMIT } from "../template.js";
+import { HttpError } from "../server/http.js";
+import { LIMIT, checkedSource } from "../template.js";
 import { guardSubmission } from "../server/submission.js";
 import { neutralSource } from "../neutral.js";
 const point = core.worldPixelFromURL;
+function submissionSource(source) {
+  // Match REST's UTF-8 decoder: count the BOM toward the limit, then remove just one.
+  return source.startsWith("\uFEFF") ? checkedSource(source).slice(1) : source;
+}
+
 function instant(s) {
   if (
     !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?$/.test(
@@ -217,7 +224,11 @@ export function server(db, origin, guard) {
     new ResourceTemplate("road://shared/{id}/{format}", { list: undefined }),
     {},
     async (uri, { id, format }) => {
-      const source = await get(db, id);
+      const source = await get(db, id).catch(error => {
+        if (error instanceof HttpError && error.status === 404)
+          throw new ResourceNotFoundError(uri.href);
+        throw error;
+      });
       return {
         contents: [
           format === "png"
@@ -252,7 +263,8 @@ export function server(db, origin, guard) {
     { ...submission, hideLocation: z.boolean().default(false) },
     async (p) => {
       await guard(true, p.turnstileToken);
-      const source = p.hideLocation ? await neutralSource(p.source) : p.source;
+      const original = submissionSource(p.source);
+      const source = p.hideLocation ? await neutralSource(original) : original;
       const id = await share(db, source, p.requestKey, true);
       return { id, url: origin + "/junctionTemplates?id=" + id };
     },
@@ -264,7 +276,7 @@ export function server(db, origin, guard) {
     submission,
     async (p) => {
       await guard(false, p.turnstileToken);
-      const id = await share(db, p.source, p.requestKey);
+      const id = await share(db, submissionSource(p.source), p.requestKey);
       return { id, url: origin + "/junctionTemplates?id=" + id };
     },
     false,

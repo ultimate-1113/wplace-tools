@@ -177,29 +177,64 @@ test("PNG checksums gate REST and MCP submissions, not existing template reads",
   assert.deepEqual(Buffer.from(await preview.arrayBuffer()), broken);
 });
 
-test("REST and MCP reject invalid scanlines even when all checksums match", async t => {
-  const { submit, env, sql, original } = setup(t);
+function chunk(name, bytes) {
+  const out = Buffer.alloc(12 + bytes.length);
+  out.writeUInt32BE(bytes.length);
+  out.write(name, 4);
+  out.set(bytes, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+  return out;
+}
+
+function indexedBody(original, rows, width = 2, height = 1, {
+  beforePalette = [], beforeData = [], afterData = [],
+} = {}) {
   const template = JSON.parse(original);
   const prefix = "data:image/png;base64,";
   const signature = Buffer.from(template.image.dataUrl.slice(prefix.length), "base64").subarray(0, 8);
-  function chunk(name, bytes) {
-    const out = Buffer.alloc(12 + bytes.length);
-    out.writeUInt32BE(bytes.length);
-    out.write(name, 4);
-    out.set(bytes, 8);
-    out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
-    return out;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 3], 8);
+  const data = Buffer.concat([signature, chunk("IHDR", header), ...beforePalette,
+    chunk("PLTE", [0,0,0, 1,2,3]), ...beforeData,
+    chunk("IDAT", deflateSync(Buffer.from(rows))), ...afterData, chunk("IEND", [])]);
+  template.image = { width, height, dataUrl: prefix + data.toString("base64") };
+  return JSON.stringify(template);
+}
+
+test("REST and MCP reject ambiguous transparency only on new uploads", async t => {
+  const { submit, env, sql, original, call } = setup(t);
+  const clear = chunk("tRNS", [0]), reversed = chunk("tRNS", [255, 0]);
+  const body = chunks => indexedBody(original, [0, 0, 1], 2, 1, chunks);
+  const duplicate = body({ beforeData: [clear, reversed] });
+  for (const source of [
+    duplicate, body({ beforePalette: [clear] }), body({ afterData: [clear] }),
+    body({ beforeData: [chunk("tRNS", [])] }), body({ beforeData: [chunk("tRNS", [0, 1, 2])] }),
+    indexedBody(original, Buffer.alloc(2049 * 2049), 2048, 2049, { beforeData: [clear, reversed] }),
+  ]) {
+    const response = await submit(source);
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /透過色/);
+    const result = await rpc(env, source);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /透過色/);
   }
-  function body(rows, width = 2, height = 1) {
-    const header = Buffer.alloc(13);
-    header.writeUInt32BE(width);
-    header.writeUInt32BE(height, 4);
-    header.set([8, 3], 8);
-    const data = Buffer.concat([signature, chunk("IHDR", header), chunk("PLTE", [0,0,0, 1,2,3]),
-      chunk("IDAT", deflateSync(Buffer.from(rows))), chunk("IEND", [])]);
-    template.image = { width, height, dataUrl: prefix + data.toString("base64") };
-    return JSON.stringify(template);
-  }
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM template_retries").get().n, 0);
+  const partial = body({ beforeData: [chunk("tRNS", [127])] });
+  const { id } = await (await submit(partial)).json();
+  assert.equal(await (await call("templates/" + id)).text(), partial);
+  assert.ok((await rpc(env, partial)).structuredContent.id);
+  sql.prepare("UPDATE templates SET source=? WHERE id=?").run(duplicate, id);
+  assert.equal(await (await call("templates/" + id)).text(), duplicate);
+  const preview = await call("templates/" + id + "?format=png");
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()),
+    Buffer.from(parseTemplate(duplicate).image.dataUrl.split(",")[1], "base64"));
+});
+
+test("REST and MCP reject invalid scanlines even when all checksums match", async t => {
+  const { submit, env, sql, original } = setup(t);
+  const body = (...args) => indexedBody(original, ...args);
   for (const rows of [[0, 0], [0, 0, 0, 0], [5, 1, 0], [1, 1, 1]]) {
     const source = body(rows);
     assert.equal(parseTemplate(source).image.width, 2);
@@ -350,18 +385,79 @@ test("REST preserves UTF-8 byte limits, anonymous flows and direct reads without
   assert.deepEqual(await submissionHeaders(false), {});
 });
 
-async function rpc(env, source, headers, extra = {}) {
+async function mcpRequest(env, method, params, headers) {
   const request = new Request(origin + "/mcp", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...headers },
-    body: JSON.stringify({
-      jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "share_template", arguments: { requestKey: uuid(), source, ...extra } },
-    }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
   const body = await (await mcp({ request, env })).text();
-  return JSON.parse(body.startsWith("event:") ? body.split("data: ")[1].split("\n")[0] : body).result;
+  return JSON.parse(body.startsWith("event:") ? body.split("data: ")[1].split("\n")[0] : body);
 }
+
+async function rpc(env, source, headers, { name = "share_template", ...extra } = {}) {
+  const params = { name, arguments: { requestKey: uuid(), source, ...extra } };
+  return (await mcpRequest(env, "tools/call", params, headers)).result;
+}
+
+test("MCP resource reads distinguish hidden and deleted templates from DB errors in both protocols", async t => {
+  const { DB, env, sql, source } = setup(t);
+  const body = source("shared"), id = await share(DB, body, uuid());
+  const read = (uri, modern) => {
+    const version = "2026-07-28", method = "resources/read";
+    if (!modern) return mcpRequest(env, method, { uri });
+    return mcpRequest(env, method, { uri, _meta: {
+      "io.modelcontextprotocol/protocolVersion": version,
+      "io.modelcontextprotocol/clientCapabilities": {},
+      "io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+    } }, { "MCP-Protocol-Version": version, "Mcp-Method": method, "Mcp-Name": uri });
+  };
+  for (const state of ["active", "hidden", "deleted", "unavailable"]) {
+    if (state === "unavailable") {
+      t.mock.method(DB, "prepare", () => ({
+        bind() { return this; },
+        async first() { throw Error("database down"); },
+      }));
+    } else sql.prepare("UPDATE templates SET state=? WHERE id=?").run(state, id);
+    for (const format of ["png", "file"]) {
+      const uri = "road://shared/" + id + "/" + format;
+      for (const modern of [false, true]) {
+        const { result, error } = await read(uri, modern);
+        if (state === "active") {
+          const item = result.contents[0];
+          assert.equal(item.uri, uri);
+          if (format === "png") assert.equal(item.blob, JSON.parse(body).image.dataUrl.split(",")[1]);
+          else assert.equal(item.text, body);
+        } else if (state === "unavailable") {
+          assert.equal(error.code, -32603);
+          assert.doesNotMatch(error.message, /database down/);
+        } else {
+          assert.equal(error.code, -32602);
+          assert.equal(error.data.uri, uri);
+        }
+      }
+    }
+  }
+});
+
+test("MCP strips one leading BOM like REST, after counting bytes and before hiding location", async t => {
+  const { env, original, submit, DB } = setup(t);
+  const upload = (source, hideLocation = false) =>
+    rpc(env, source, {}, { name: "upload_template", hideLocation });
+  const bom = "\uFEFF";
+  assert.equal((await upload(bom + original)).structuredContent.id, official);
+  assert.equal((await upload(bom + original, true)).structuredContent.id,
+    (await upload(original, true)).structuredContent.id);
+  const text = " \n" + original + "\t ";
+  const exact = bom + text + " ".repeat(LIMIT - Buffer.byteLength(bom + text));
+  const { id } = await (await submit(exact, {}, false)).json();
+  assert.equal((await rpc(env, exact)).structuredContent.id, id);
+  assert.equal(await get(DB, id), exact.slice(1));
+  for (const invalid of [bom + bom + original, " " + bom + original, exact + " "]) {
+    assert.equal((await rpc(env, invalid)).isError, true);
+    assert.equal((await upload(invalid, true)).isError, true);
+  }
+});
 
 test("MCP and REST share an atomic D1 budget independent of X-Forwarded-For", async t => {
   const { env, sql, source, submit, act } = setup(t);

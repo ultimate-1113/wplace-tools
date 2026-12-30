@@ -20,7 +20,17 @@ export function resetEditor() {
 }
 
 export function attachEditor(template, apply, setBusy) {
-  current = { template, apply, setBusy };
+  let stroke, before;
+  current = {
+    template,
+    // A stroke begins before the conversion job. Undo/redo is synchronous.
+    onStroke(active) { stroke = active ? draftSnapshot() : undefined; },
+    setBusy(active) {
+      before = active ? stroke ?? draftSnapshot() : undefined;
+      setBusy(active);
+    },
+    apply(next, stats) { apply(next, stats, before); },
+  };
   panel.hidden = false;
 }
 
@@ -30,6 +40,24 @@ export function positionEditor(template) {
 
 export function pauseEditor(paused) {
   panel.inert = paused;
+}
+
+let stylesReady;
+function loadStyles() {
+  if (!stylesReady) stylesReady = new Promise((resolve, reject) => {
+    // A failed stylesheet needs a new link to trigger another load.
+    const previous = document.getElementById("editor-style");
+    const link = previous.cloneNode(false);
+    link.rel = "stylesheet";
+    link.media = "all";
+    link.onload = resolve;
+    link.onerror = () => {
+      stylesReady = undefined;
+      reject(Error("編集画面を読み込めません。閉じてもう一度開いてください。"));
+    };
+    previous.replaceWith(link);
+  });
+  return stylesReady;
 }
 
 panel.ontoggle = async () => {
@@ -43,13 +71,11 @@ panel.ontoggle = async () => {
     return;
   }
   const token = ++generation;
-  const styles = document.getElementById("editor-style");
-  styles.rel = "stylesheet";
-  styles.media = "all";
   try {
-    const { mountEditor } = await import("./editor.js");
+    const [{ mountEditor }] = await Promise.all([import("./editor.js"), loadStyles()]);
     if (generation !== token) return;
-    editor = mountEditor(body, current.template, current.apply, current.setBusy);
+    body.replaceChildren();
+    editor = mountEditor(body, current.template, current.apply, current.setBusy, current.onStroke);
     if (panel.open) output.scrollIntoView({ block: "start" });
   } catch (err) {
     if (generation === token) body.textContent = err.message;
@@ -82,6 +108,7 @@ function cancelRestore() {
 function changedElsewhere(text) {
   if (restoring?.text !== text) cancelRestore();
   drafts.hidden = false;
+  restore.disabled = !text;
   remove.disabled = true;
   status.textContent = text ? "別のタブで下書きが更新されました" : "別のタブで下書きが削除されました";
 }
@@ -90,6 +117,11 @@ window.addEventListener("storage", event => {
   try {
     const text = localStorage.getItem(key);
     if (text !== knownDraft) changedElsewhere(text);
+    else if (remove.disabled && !restoring) {
+      drafts.hidden = !text;
+      restore.disabled = remove.disabled = false;
+      status.textContent = "";
+    }
   } catch { /* Storage may have become unavailable. */ }
 });
 remove.onclick = () => {
@@ -122,7 +154,7 @@ export function saveDraft(text, before) {
     localStorage.setItem(key, text);
     localWrites++;
     knownDraft = text;
-    remove.disabled = false;
+    restore.disabled = remove.disabled = false;
     status.textContent = "この端末に自動保存しました";
   } catch { status.textContent = "下書きを保存できません"; }
 }
@@ -132,7 +164,7 @@ export function onRestore(callback) {
     let request;
     try {
       const text = localStorage.getItem(key);
-      if (!text) throw Error("下書きが見つかりません");
+      if (!text) return changedElsewhere(null);
       if (restoring?.text === text) return;
       cancelRestore();
       request = restoring = { text, controller: new AbortController() };

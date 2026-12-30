@@ -23,8 +23,8 @@ let browser;
 before(async () => { browser = await chromium.launch({ channel: "chrome" }); });
 after(async () => browser?.close());
 
-async function open(t, delay) {
-  const context = await browser.newContext({ baseURL: "https://local.test", serviceWorkers: "block" });
+async function open(t, delay, options = {}) {
+  const context = await browser.newContext({ baseURL: "https://local.test", serviceWorkers: "block", ...options });
   t.after(() => context.close());
   context.setDefaultTimeout(4500);
   const gate = Promise.withResolvers();
@@ -38,10 +38,13 @@ async function open(t, delay) {
     if (url.origin !== "https://local.test") return route.abort();
     const file = url.pathname.slice(1);
     if (file === "start") return route.fulfill({ contentType: "text/html", body: "local" });
+    if (["tools.css", "style.css", "studio.css", "editor.css", "road-extra.css"].includes(file))
+      return route.fulfill({ path: file });
     if (file === "roadDesign") {
       const header = await readFile("layout/header.html", "utf8");
       const body = (await readFile("roadDesign.html", "utf8")).replace(/<h1>.*?<\/h1>/, header)
-        .replace("</head>", '<link id="editor-style" href="./editor.css"></head>');
+        .replace("</head>", '<link rel="stylesheet" href="./studio.css"><link rel="stylesheet" href="./road-extra.css">' +
+          '<link id="editor-style" href="./editor.css"></head>');
       return route.fulfill({ contentType: "text/html", body });
     }
     // The unbundled worker cannot resolve the bare package import.
@@ -75,6 +78,12 @@ async function anotherTab(page) {
   const other = await page.context().newPage();
   await other.goto("/start");
   return other;
+}
+
+async function checkDraft(page, other, expected) {
+  // Only propagation to a separate document is asynchronous.
+  assert.equal(await load(page, draftKey), expected);
+  await other.waitForFunction(([key, value]) => localStorage.getItem(key) === value, [draftKey, expected]);
 }
 
 test("all eight legacy settings survive migration and a second load", async t => {
@@ -172,21 +181,75 @@ test("early shape changes merge only the edits made to each shape", async t => {
   assert.equal((await form(page)).width, "7");
 });
 
+for (const savedCircle of [true, false]) {
+  test("early circle edits never land on the last opened line, saved circle: " + savedCircle, async t => {
+    const { page, requested, release } = await open(t, "design-settings.js");
+    const line = new URLSearchParams({ kind: "line", start: url(1), end: url(20), width: 13 }).toString();
+    await store(page, key, "line");
+    await store(page, key + ":line", line);
+    if (savedCircle) await store(page, key + ":circle", new URLSearchParams({ ...circle, width: 9 }).toString());
+    await page.goto("/roadDesign", { waitUntil: "domcontentloaded" });
+    await requested;
+    await page.fill("#center", url(0));
+    await page.fill("#radius", "17");
+    if (savedCircle) await page.fill("#width", "7");
+    release();
+    await page.waitForSelector(ready);
+    assert.equal(await load(page, key + ":line"), line);
+    const result = await form(page);
+    assert.equal(result.kind, "circle");
+    assert.equal(result.radius, "17");
+    assert.equal(result.center, url(0));
+    assert.equal(result.width, savedCircle ? "7" : "5");
+    await visit(page);
+    assert.deepEqual(await form(page), result);
+  });
+}
+
 test("early drawing remains available after the rest of the settings load", async t => {
   const { page, requested, release } = await open(t, "design-settings.js");
-  await store(page, key, new URLSearchParams(circle).toString());
+  await store(page, key, new URLSearchParams({ ...circle, width: 9, spacing: 6 }).toString());
   await page.goto("/roadDesign", { waitUntil: "domcontentloaded" });
   await requested;
   await page.fill("#center", url(0));
   await page.fill("#radius", "21");
+  const submitted = await form(page);
   await page.click(submit);
   await page.waitForSelector("#download[href]");
   const download = await page.getAttribute("#download", "href");
   release();
   await page.waitForSelector(ready);
   assert.equal(await page.getAttribute("#download", "href"), download);
+  assert.deepEqual(await form(page), submitted);
+  await page.click(ready);
+  assert.ok(await page.isVisible(".design-settings input"));
+  await visit(page);
+  assert.deepEqual(await form(page), submitted);
   assert.equal((await form(page)).radius, "21");
   assert.equal((await form(page)).center, url(0));
+});
+
+test("a pending drawing cannot validate a different set of parameters", async t => {
+  const { page } = await open(t);
+  await visit(page);
+  await page.fill("#center", url(0));
+  await page.evaluate(() => {
+    const Worker = window.Worker;
+    window.Worker = class extends Worker {
+      postMessage(request) {
+        if (request.validationOnly) return super.postMessage(request);
+        window.finish = () => super.postMessage(request);
+      }
+    };
+  });
+  await page.click(submit);
+  // Hydration can change the controls without firing an input event.
+  await page.evaluate(() => { document.querySelector("#spacing").value = "4"; });
+  await page.click(ready);
+  await page.evaluate(() => window.finish());
+  await page.waitForSelector(ready + ":enabled");
+  assert.ok(await page.isHidden(".design-settings input"));
+  assert.match(await page.textContent("#message"), /並行間隔/);
 });
 
 test("late shared settings survive storage refusal, but not an explicit reset", async t => {
@@ -267,7 +330,7 @@ for (const action of ["finish", "interrupt", "fail"]) {
     assert.equal(await page.isDisabled(remove), action !== "finish");
     assert.ok(protectedWhileLoading);
     await page.locator(remove).evaluate(button => button.click());
-    assert.equal(await load(other, draftKey), action === "finish" ? null : action === "fail" ? "broken" : draft);
+    await checkDraft(page, other, action === "finish" ? null : action === "fail" ? "broken" : draft);
   });
 }
 
@@ -317,7 +380,7 @@ test("a later save from another tab wins only over an already started drawing", 
   const other = await anotherTab(page);
   await page.evaluate(data => {
     window.Worker = class {
-      postMessage() { window.finishDrawing = () => this.onmessage({ data }); }
+      postMessage() { window.finishDrawing = (result = data) => this.onmessage({ data: result }); }
       terminate() {}
     };
   }, { template, text: draft, paintedPx });
@@ -329,36 +392,274 @@ test("a later save from another tab wins only over an already started drawing", 
   await page.bringToFront();
   await page.evaluate(() => window.finishDrawing());
   assert.ok(await page.isVisible("#download[href]"));
+  assert.equal(await load(page, draftKey), newer);
   assert.equal(await load(other, draftKey), newer);
   assert.ok(await page.isDisabled(remove));
   await page.click(submit);
   await page.evaluate(() => window.finishDrawing());
-  assert.equal(await load(other, draftKey), draft);
+  await checkDraft(page, other, draft);
   assert.ok(await page.isEnabled(remove));
+  // A stale copy of the first drawing must not satisfy the post-deletion check.
+  const next = generateRoadWithStats({ ...circle, radius: 54 });
+  const text = JSON.stringify(next.template);
+  await page.fill("#radius", "54");
   await page.click(submit);
   await page.click(remove);
-  await page.evaluate(() => window.finishDrawing());
-  assert.equal(await load(other, draftKey), draft);
+  assert.equal(await load(page, draftKey), null);
+  await page.evaluate(data => window.finishDrawing(data), { ...next, text });
+  await checkDraft(page, other, text);
 });
 
-test("invalid conditions do not discard a restored drawing or its undo history", async t => {
+test("mobile emulation: rotation during touch erasing cancels only the pending stroke", async t => {
+  const { page } = await open(t, undefined, { isMobile: true, hasTouch: true });
+  const device = await page.context().newCDPSession(page);
+  const rotate = landscape => device.send("Emulation.setDeviceMetricsOverride", {
+    mobile: true, deviceScaleFactor: 2,
+    width: landscape ? 844 : 390, height: landscape ? 390 : 844,
+    screenOrientation: landscape ? { type: "landscapePrimary", angle: 90 } : { type: "portraitPrimary", angle: 0 },
+  });
+  await rotate(false);
+  const line = generateRoadWithStats({ kind: "line", start: url(-495), end: url(495), width: 99 }).template;
+  const original = JSON.stringify(line);
+  await store(page, draftKey, original);
+  await visit(page);
+  await page.click(restore);
+  await page.click(".studio summary");
+  await page.selectOption("[data-id=tool]", "erase");
+  const canvas = page.locator("[data-id=canvas]");
+  const undo = page.locator("[data-id=undo]");
+  const center = () => canvas.evaluate(el => {
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    const rect = el.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  for (const landscape of [true, false]) {
+    await page.waitForFunction(() => {
+      const el = document.querySelector("[data-id=canvas]");
+      return el.width === el.clientWidth && el.height === el.clientHeight;
+    });
+    const before = await canvas.evaluate(el => el.width);
+    const point = await center();
+    await canvas.evaluate(el => {
+      window.pressed = false;
+      el.addEventListener("pointerdown", e => { window.pressed = e.pointerType === "touch"; }, { once: true });
+    });
+    await device.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+    await page.waitForFunction(() => window.pressed);
+    await rotate(landscape);
+    await page.waitForFunction(w => {
+      const el = document.querySelector("[data-id=canvas]");
+      return el.width !== w && el.width === el.clientWidth;
+    }, before);
+    await device.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await page.waitForSelector(".wp-editor fieldset:enabled");
+    assert.equal(await load(page, draftKey), original);
+    assert.ok(await undo.isDisabled());
+    const at = await center();
+    await page.touchscreen.tap(at.x, at.y);
+    await page.waitForSelector("[data-id=undo]:enabled");
+    assert.notEqual(await load(page, draftKey), original);
+    await undo.click();
+    assert.equal(await load(page, draftKey), original);
+  }
+});
+
+test("a stroke protects the other tab's save from pointer down, not only on release", async t => {
+  const { page } = await open(t);
+  await store(page, draftKey, draft);
+  await visit(page);
+  const other = await anotherTab(page);
+  await page.bringToFront();
+  await page.click(restore);
+  await page.click(".studio summary");
+  await page.selectOption("[data-id=tool]", "pen");
+  await page.locator("[data-id=canvas]").hover();
+  await page.mouse.down();
+  const newer = JSON.stringify({ ...template, name: "second tab" });
+  await store(other, draftKey, newer);
+  await page.waitForSelector(remove + ":disabled");
+  await page.mouse.up();
+  await page.waitForSelector("[data-id=undo]:enabled");
+  assert.equal(await load(page, draftKey), newer);
+  assert.ok(await page.isVisible("#download[href]"));
+  const saved = await page.locator("#download").evaluate(async a => (await fetch(a.href)).json());
+  assert.notEqual(saved.image.dataUrl, template.image.dataUrl);
+});
+
+test("a rotation must not overwrite a draft saved elsewhere during conversion", async t => {
   const { page } = await open(t);
   const original = generateRoadWithStats({ kind: "line", start: url(-15), end: url(15) }).template;
   await store(page, draftKey, JSON.stringify(original));
   await visit(page);
+  const other = await anotherTab(page);
+  await page.bringToFront();
+  await page.click(restore);
+  await page.click(".studio summary");
+  await page.waitForSelector("[data-id=cw]:enabled");
+  await page.evaluate(() => {
+    // Hold the editor's yield before it starts the asynchronous conversion.
+    const schedule = window.setTimeout;
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay !== 0) return schedule(fn, delay, ...args);
+      window.setTimeout = schedule;
+      window.resumeEdit = () => fn(...args);
+    };
+    document.querySelector("[data-id=cw]").click();
+  });
+  await store(other, draftKey, draft);
+  await page.waitForSelector(remove + ":disabled");
+  await page.evaluate(() => window.resumeEdit());
+  await page.waitForSelector("[data-id=undo]:enabled");
+  assert.equal(await load(page, draftKey), draft);
+  assert.ok(await page.isVisible("#download[href]"));
+  assert.match(await page.textContent(status), /別のタブ/);
+  await page.click("[data-id=undo]");
+  assert.deepEqual(JSON.parse(await load(page, draftKey)), original);
+});
+
+test("invalid conditions do not discard a restored drawing or its undo history", t => preserveHistory(t, false));
+test("a failed drawing does not discard a restored drawing or its undo history", t => preserveHistory(t, true));
+
+async function preserveHistory(t, draw) {
+  const { page } = await open(t);
+  const original = generateRoadWithStats({ kind: "line", start: url(-15), end: url(15) }).template;
+  await store(page, draftKey, JSON.stringify(original));
+  await visit(page);
+  if (draw) {
+    await page.fill("#center", url(0));
+    await page.fill("#spacing", "4");
+  }
   await page.click(restore);
   await page.click(".studio summary");
   await page.click("[data-id=cw]");
   await page.waitForSelector("[data-id=undo]:enabled");
   await page.click(".studio summary");
   const download = await page.getAttribute("#download", "href");
-  await page.click(ready);
+  if (draw) {
+    await page.click(submit);
+    await page.waitForSelector(submit + ":enabled");
+    assert.match(await page.textContent("#message"), /並行間隔/);
+  } else await page.click(ready);
   assert.equal(await page.getAttribute("#download", "href"), download);
   assert.ok(await page.isEnabled("#share"));
   await page.click(".studio summary");
   await page.click("[data-id=undo]");
   await page.waitForSelector("#download[href]");
   assert.deepEqual(await page.locator("#download").evaluate(async a => (await fetch(a.href)).json()), original);
+}
+
+test("removing and replacing a draft in another tab updates the available actions", async t => {
+  const { page } = await open(t);
+  await store(page, draftKey, draft);
+  await visit(page);
+  const other = await anotherTab(page);
+  await other.evaluate(k => localStorage.removeItem(k), draftKey);
+  await page.waitForSelector(remove + ":disabled");
+  assert.ok(await page.isDisabled(restore));
+  await store(other, draftKey, draft);
+  await page.waitForSelector(remove + ":enabled");
+  assert.ok(await page.isEnabled(restore));
+  assert.equal(await page.textContent(status), "");
+});
+
+test("leaving a shared route clears its state even with no local settings", async t => {
+  const { page } = await open(t);
+  await visit(page);
+  const hash = "#road=" + prepareDrawing(circle).spec;
+  await page.evaluate(h => { location.hash = h; }, hash);
+  await page.waitForFunction(() => document.querySelector("#radius").value === "53");
+  await page.click(submit);
+  await page.waitForSelector("#download[href]");
+  await page.click(ready);
+  await page.waitForSelector(".design-settings input:visible");
+  await page.evaluate(() => new Promise(resolve => {
+    addEventListener("hashchange", () => resolve(), { once: true });
+    history.back();
+  }));
+  assert.equal(await currentHash(page), "");
+  assert.equal(await page.inputValue("#center"), "");
+  assert.ok(await page.isHidden(".design-settings input"));
+  assert.ok(await page.isHidden("#output"));
+  await page.selectOption("#kind", "line");
+  await page.selectOption("#kind", "circle");
+  assert.equal(await currentHash(page), "");
+});
+
+test("leaving a shared route with an edited draft keeps its undo history", async t => {
+  const { page } = await open(t);
+  await store(page, draftKey, draft);
+  await visit(page, "#road=" + prepareDrawing(circle).spec);
+  await page.click(restore);
+  await page.click(".studio summary");
+  await page.click("[data-id=cw]");
+  await page.waitForSelector("[data-id=undo]:enabled");
+  await page.evaluate(() => new Promise(resolve => {
+    addEventListener("hashchange", () => resolve(), { once: true });
+    location.hash = "";
+  }));
+  assert.equal(await page.inputValue("#center"), "");
+  assert.ok(await page.isVisible("[data-id=undo]:enabled"));
+});
+
+for (const retry of ["manual", "online"]) {
+  test("a failed settings download preserves the drawing on retry: " + retry, async t => {
+    const { page } = await open(t);
+    await page.route("**/design-settings.js", route => route.fulfill({ status: 503 }), { times: 1 });
+    await page.goto("/roadDesign");
+    const button = "#road .retry-settings";
+    await page.waitForSelector(button);
+    await page.fill("#center", url(20));
+    await page.fill("#radius", "19");
+    await page.click(submit);
+    await page.waitForSelector("#download[href]");
+    const download = await page.getAttribute("#download", "href");
+    if (retry === "manual") await page.click(button);
+    else await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForSelector(ready);
+    assert.equal(await page.locator(button).count(), 0);
+    assert.equal(await page.getAttribute("#download", "href"), download);
+    assert.equal(await load(page, key), "circle");
+    await visit(page);
+    assert.equal((await form(page)).center, url(20));
+    assert.equal((await form(page)).radius, "19");
+  });
+}
+
+test("reopening the editor retries missing CSS before enabling touch edits", async t => {
+  const { page } = await open(t);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.route("**/editor.css", route => route.fulfill({ status: 503 }), { times: 1 });
+  await store(page, draftKey, draft);
+  await visit(page);
+  await page.click(restore);
+  await page.click(".studio summary");
+  await page.waitForFunction(() => document.querySelector(".studio div").textContent.length > 0);
+  assert.equal(await page.locator(".wp-editor canvas").count(), 0);
+  assert.ok(await page.isVisible("#download[href]"));
+  await page.click(".studio summary");
+  await page.click(".studio summary");
+  await page.waitForSelector(".wp-editor fieldset:enabled");
+  const canvas = page.locator(".wp-editor canvas").first();
+  assert.equal(await canvas.evaluate(el => getComputedStyle(el).touchAction), "none");
+});
+
+test("the old download cannot be used while replacing a drawing or restoring a draft", async t => {
+  const { page, requested, release } = await open(t, "editor-png.js");
+  await visit(page);
+  await page.fill("#center", url(0));
+  await page.click(submit);
+  await page.waitForSelector("#download[href]");
+  await store(page, draftKey, draft);
+  await page.evaluate(() => { window.Worker = class { postMessage() {} terminate() {} }; });
+  await page.click(submit);
+  assert.equal(await page.getAttribute("#download", "href"), null);
+  await startRestore(page);
+  await requested;
+  assert.equal(await page.getAttribute("#download", "href"), null);
+  assert.ok(await page.isDisabled("#share"));
+  release();
+  await waitRestore(page);
+  assert.deepEqual(await page.locator("#download").evaluate(async a => (await fetch(a.href)).json()), template);
 });
 
 test("an invalid hash is removed without discarding the current drawing", async t => {

@@ -53,11 +53,11 @@ export function show(text, template, updateImage = true, paintedPx) {
   invalidate();
   render(text, template, updateImage, paintedPx);
   if (!updateImage) saveDraft(text);
-  attachEditor(template, (next, stats) => {
+  attachEditor(template, (next, stats, before) => {
     const updated = JSON.stringify(next);
     resetLinks();
     render(updated, next, true, stats.total);
-    saveDraft(updated);
+    saveDraft(updated, before);
     el("output").dispatchEvent(new CustomEvent("edited", { detail: { text: updated, template: next } }));
   }, value => {
     busy = value;
@@ -80,10 +80,11 @@ function render(text, template, updateImage, paintedPx) {
   syncLinks();
   message("");
 }
-const revoked = new Set();
+const revoked = new Map();
+let revision = 0;
 document.addEventListener("template-moderated", ({ detail }) => {
   if (detail?.action !== "hide" && detail?.action !== "delete") return;
-  revoked.add(detail.id);
+  revoked.set(detail.id, ++revision);
   if (shared.href && new URL(shared.href).searchParams.get("id") === detail.id) {
     if (copied === shared.href) message("");
     clearShared();
@@ -94,13 +95,14 @@ document.addEventListener("template-moderated", ({ detail }) => {
 });
 
 // A completed POST belongs to its original work, never to the new copy button.
-function previousResult(text, url, error) {
+function previousResult(text, listed, neutral, url, error) {
   const result = document.createElement("p");
   result.setAttribute("role", "status");
   const name = document.createElement("bdi");
   name.translate = false;
   name.textContent = JSON.parse(text).name;
-  result.append(name, " ");
+  result.append(name, " ", listed ? "公開" : "リンク限定", " / ",
+    neutral ? "設置地点を原点に移動" : "設置地点を維持", " ");
   if (url) {
     const link = document.createElement("a");
     link.href = url;
@@ -111,11 +113,13 @@ function previousResult(text, url, error) {
   el("message").after(result);
 }
 
-export async function submitTemplate(source, current, listed, isCurrent) {
+export async function submitTemplate(source, current, listed, isCurrent, neutral = false) {
   const { submissionHeaders } = await import("./moderation.js");
   if (!isCurrent()) return;
   const headers = await submissionHeaders(listed);
   if (!isCurrent()) return;
+  document.dispatchEvent(new Event("template-check"));
+  const sent = revision;
   try {
     const r = await fetch(listed ? "/api/templates?listed=1" : "/api/templates", {
       method: "POST",
@@ -124,12 +128,13 @@ export async function submitTemplate(source, current, listed, isCurrent) {
     });
     const data = await r.json();
     if (!r.ok) throw Error(data.error);
-    if (revoked.has(data.id ?? new URL(data.url, location.href).searchParams.get("id")))
+    document.dispatchEvent(new Event("template-check"));
+    if (revoked.get(data.id ?? new URL(data.url, location.href).searchParams.get("id")) > sent)
       throw Error("共有IDまたは再送キーを使用できません");
-    if (!isCurrent()) previousResult(source, data.url);
+    if (!isCurrent()) previousResult(source, listed, neutral, data.url);
     return data.url;
   } catch (err) {
-    if (!isCurrent()) previousResult(source, null, err.message);
+    if (!isCurrent()) previousResult(source, listed, neutral, null, err.message);
     else throw err;
   }
 }
@@ -139,6 +144,8 @@ share.onclick = async () => {
   const token = selection;
   const isCurrent = () => current === key && token === selection && !reading && !busy && !invalid;
   if (shared.href) {
+    document.dispatchEvent(new Event("template-check"));
+    if (!shared.href) return;
     const url = shared.href;
     try {
       await navigator.clipboard.writeText(url);
