@@ -14,7 +14,7 @@ import { buildOffline } from "./offline-build.js";
 import { buildGuide } from "./build-mcp.js";
 const pages = (await readdir(".")).filter((n) => n.endsWith(".html"));
 await mkdir("dist", { recursive: true });
-const entries = [...pages.map((n) => n.replace(".html", ".js")), "analytics.js",
+const entries = [...pages.map((n) => n.replace(".html", ".js")), "analytics.js", "neutral.js", "moderation.js",
   "home.css", "tools.css", "form-tools.css", "studio.css", "road-extra.css", "editor.css", "moderation.css"];
 const common = {
   entryNames: "assets/[name]-[hash]",
@@ -71,7 +71,7 @@ function emit(path) {
     body = body.replaceAll("./" + dep.path.split("/").at(-1), "./" + name.split("/").at(-1));
     return { ...dep, path: name };
   });
-  const name = path.endsWith(".js") || info.entryPoint === "editor.css" ? pin(path, body) : path;
+  const name = path.endsWith(".js") || ["editor.css", "studio.css"].includes(info.entryPoint) ? pin(path, body) : path;
   names.set(path, name);
   outputs[name] = { ...info, imports, body };
   return name;
@@ -80,8 +80,13 @@ for (const path of bundles.keys()) emit(path);
 for (const [name, info] of Object.entries(outputs)) await writeFile(name, info.body);
 const assets = new Map(Object.entries(outputs).filter(([,info]) => info.entryPoint)
   .map(([path, info]) => [info.entryPoint, path.slice(5)]));
-for (const file of ["sitemap.xml", "_headers"])
-  await copyFile(file, "dist/" + file);
+await copyFile("sitemap.xml", "dist/sitemap.xml");
+// A missing bundle must not become an immutable copy of the Pages index fallback.
+await writeFile("dist/assets/404.html", "<!doctype html><title>404</title>404");
+const headers = (await readFile("_headers", "utf8")).trimEnd();
+const immutable = Object.keys(outputs).sort().map(path =>
+  path.slice("dist".length) + "\n  Cache-Control: public, max-age=31536000, immutable");
+await writeFile("dist/_headers", [headers, ...immutable, ""].join("\n"));
 await writeFile(
   "dist/_routes.json",
   JSON.stringify({

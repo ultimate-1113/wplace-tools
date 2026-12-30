@@ -177,8 +177,8 @@ self.addEventListener("fetch", (event) => {
     const match = /^assets\/(?:[\w-]+\/)*[\w-][\w.-]*-[A-Z0-9]{8}\.(?:m?(js)|(css))$/.exec(path);
     if (!match) return;
     const extension = match[1] || match[2];
-    const pinned = /^assets\/(road-worker|chunk|editor)-([\w-]{43})-[A-Z0-9]{8}\.(js|css)$/.exec(path);
-    const expected = pinned && ({ "road-worker": "worker", chunk: "script", editor: "style" })[pinned[1]];
+    const pinned = /^assets\/(road-worker|chunk|editor|neutral|moderation)-([\w-]{43})-[A-Z0-9]{8}\.(js|css)$/.exec(path);
+    const expected = pinned && (pinned[1] === "road-worker" ? "worker" : pinned[1] === "editor" ? "style" : "script");
     const cached = pinned && request.destination === expected && (extension === "css") === (expected === "style")
       ? pinnedAsset(url.href, pinned[2], mediaTypes[extension]).catch(() => undefined)
       : updatedAsset(self.registration.waiting, url.href, extension);

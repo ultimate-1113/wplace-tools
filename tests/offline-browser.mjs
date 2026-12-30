@@ -141,7 +141,7 @@ async function measureTraffic() {
     assert.deepEqual(icon, ["icon.svg"]);
     const middle = {};
     for (const file of await readdir("dist/assets")) {
-      const match = /^(road-worker|chunk|editor)-([\w-]{43})-[A-Z0-9]{8}\.(js|css)$/.exec(file);
+      const match = /^(road-worker|chunk|editor|neutral|moderation)-([\w-]{43})-[A-Z0-9]{8}\.(js|css)$/.exec(file);
       if (!match) continue;
       const [, name, hash, ext] = match;
       const source = await readFile("dist/assets/" + file, "utf8");
@@ -153,7 +153,9 @@ async function measureTraffic() {
       middle[key] = "assets/" + name + "-" + digest(body) + "-TEST2026." + ext;
       await writeFile("dist/" + middle[key], body);
     }
-    assert.deepEqual(Object.keys(middle).sort(), ["countPainted", "editor", "enableEnglish", "mountEditor", "road-worker"]);
+    assert.deepEqual(Object.keys(middle).sort(), [
+      "countPainted", "editor", "enableEnglish", "moderation", "mountEditor", "neutral", "road-worker",
+    ]);
     assert.deepEqual((await update("intermediate update")).sort(), Object.values(middle).sort());
     for (const path of Object.values(middle)) await rm("dist/" + path);
     await writeFile("dist/index.html", (await readFile("dist/index.html", "utf8")) + "<!-- third -->");
@@ -181,9 +183,10 @@ async function measureTraffic() {
       const load = key => import(new URL(files[key], location.href).href);
       const { countPainted } = await load("countPainted");
       return [typeof (await load("enableEnglish")).enableEnglish, typeof (await load("mountEditor")).mountEditor,
+        typeof (await load("neutral")).neutralSource, typeof (await load("moderation")).mountModeration,
         style.sheet.cssRules.length > 0, await countPainted(template)];
     }, { files: middle, template: result.template });
-    assert.deepEqual(lazy, ["function", "function", true, result.paintedPx]);
+    assert.deepEqual(lazy, ["function", "function", "function", "function", true, result.paintedPx]);
     await page.context().setOffline(false);
     await page.close();
     await checkOffline(origin, true);

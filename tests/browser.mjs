@@ -19,6 +19,11 @@ try {
     if (/Content Security Policy/i.test(msg.text())) errors.push(msg.text());
   });
   const coordinates = "https://wplace.live/?lat=0&lng=0";
+  for (const suffix of ["js", "css"]) {
+    const missing = await fetch(origin + "/assets/missing-ABC12345." + suffix);
+    assert.equal(missing.status, 404);
+    assert.doesNotMatch(missing.headers.get("cache-control") || "", /immutable/);
+  }
   for (const [width, colorScheme] of [
     [360, "light"],
     [360, "dark"],
