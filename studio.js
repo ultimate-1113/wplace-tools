@@ -22,7 +22,7 @@ export function resetEditor() {
 export function attachEditor(template, apply, setBusy) {
   let stroke, before;
   current = {
-    template,
+    template, moves: [],
     // A stroke begins before the conversion job. Undo/redo is synchronous.
     onStroke(active) { stroke = active ? draftSnapshot() : undefined; },
     setBusy(active) {
@@ -35,7 +35,13 @@ export function attachEditor(template, apply, setBusy) {
 }
 
 export function positionEditor(template) {
-  return editor?.move(template);
+  if (editor) return editor.move(template);
+  if (!current) return false;
+  // Keep placement undoable even before the lazy editor is opened. Moves
+  // share the PNG; replay them against a single decoded buffer.
+  if (current.moves.length === 32) current.template = current.moves.shift();
+  current.moves.push(template);
+  return true;
 }
 
 export function pauseEditor(paused) {
@@ -75,7 +81,7 @@ panel.ontoggle = async () => {
     const [{ mountEditor }] = await Promise.all([import("./editor.js"), loadStyles()]);
     if (generation !== token) return;
     body.replaceChildren();
-    editor = mountEditor(body, current.template, current.apply, current.setBusy, current.onStroke);
+    editor = mountEditor(body, current.template, current.apply, current.setBusy, current.onStroke, current.moves);
     if (panel.open) output.scrollIntoView({ block: "start" });
   } catch (err) {
     if (generation === token) body.textContent = err.message;

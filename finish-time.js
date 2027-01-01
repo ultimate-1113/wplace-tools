@@ -113,8 +113,13 @@ export function calcFinishFromTwoPoints(dt1Val, rem1, dt2Val, rem2) {
 }
 
 export function readIntLike(str) {
-  // "350,000" や "350000" を許容
-  const v = String(str).replace(/,/g, "").trim();
-  if (!/^\d+$/.test(v)) return NaN;
-  return Number(v);
+  let value = String(str).trim();
+  if (!/^\d+$/.test(value)) {
+    // 本家の残数表示は地域によって区切りが異なる。小数や混在した区切りは除去しない。
+    const grouped = value.match(/^[1-9]\d{0,2}([,. \u00a0\u202f])\d{3}(?:\1\d{3})*$/);
+    if (!grouped) return NaN;
+    value = value.replaceAll(grouped[1], "");
+  }
+  const count = Number(value);
+  return Number.isSafeInteger(count) ? count : NaN;
 }

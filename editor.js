@@ -1,7 +1,9 @@
-import { parseTemplate } from "./template.js";
+import { checkedSource, parseTemplate, prepareTemplate } from "./template.js";
+import { overlayInfo, overlayRect } from "./overlay-geometry.js";
+import { renderOverlay, paletteStatus } from "./overlay-colors.js";
 import {
   MAX_CACHED_COLORS, differences, gaps, histogram, history, merge, mergeRect, offsetFor, pixelAt,
-  rectOf, replaceColor, sameRect, strokeStats, transform, unevenEdges,
+  rectOf, replaceColor, resizeFrame, sameRect, strokeStats, transform, turnedRect, unevenEdges,
 } from "./editor-core.js";
 import { readFrame, toTemplate } from "./editor-png.js";
 import { fileStem, loadFile, loadPublic, splitFiles } from "./editor-io.js";
@@ -17,14 +19,15 @@ function historyEntry(frame, template, stats) {
   return { frame, template, stats: stats.colors.length <= MAX_CACHED_COLORS ? stats : undefined };
 }
 
-export function mountEditor(container, template, onChange, setBusy = () => {}, onStroke = () => {}) {
+export function mountEditor(container, template, onChange, setBusy = () => {}, onStroke = () => {}, moves = []) {
   mounts.get(container)?.();
   const controller = new AbortController(), { signal } = controller;
   const ui = panel(container), colors = colorPanel(ui);
   const urls = [];
-  let historyState, initial, layer, preview, findings, busy = false;
+  let historyState, initial, layer, layerRect, preview, findings, busy = false;
   let mode = "edit";
   const frame = () => historyState.current.frame;
+  const currentTemplate = () => historyState.current.template;
   const point = (x, y) => ({ x: x.valueAsNumber, y: y.valueAsNumber });
   const basePoint = () => point(ui.ax, ui.ay);
   const layerPoint = () => point(ui.bx, ui.by);
@@ -77,7 +80,7 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     if (mode === "anchor") return { mode: "anchor" };
     if (mode !== "edit") return { mode: "pan" };
     return {
-      mode: ui.tool.value, symmetry: ui.symmetry.value,
+      mode: ui.tool.value, symmetry: ui.symmetry.value, wplaceLine: ui.wplaceLine.checked,
       color: ui.tool.value === "erase" ? 0 : Number(ui.color.value),
     };
   }
@@ -122,16 +125,17 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     ui.mode.hidden = mode === "edit";
     ui.description.textContent = description;
     ui.confirm.hidden = mode !== "preview";
+    ui.applyOverlay.hidden = mode !== "overlay" || overlayInfo(currentTemplate()).clipped;
     ui.findings.hidden = mode !== "gaps";
     ui.tool.disabled = ui.symmetry.disabled = mode !== "edit";
-    for (const key of ["ccw", "cw", "flipX", "flipY", "replace"])
+    for (const key of ["ccw", "cw", "flipX", "flipY", "replace", "allowColors", "resize"])
       ui[key].disabled = mode !== "edit" || (key === "replace" && !colors.source);
-    if (mode !== "preview") preview = null;
+    if (mode !== "preview" && mode !== "overlay") preview = null;
     if (mode !== "gaps") findings = null;
   }
 
   function edit(fit) {
-    const reset = mode === "preview" || mode === "diff";
+    const reset = mode === "preview" || mode === "diff" || mode === "overlay";
     display("edit");
     main.show(frame(), { fit: fit ?? (reset ? true : undefined), anchor: anchored() && basePoint() });
   }
@@ -143,6 +147,18 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     urls.length = 0;
   }
 
+  function refreshOptions(current, stats) {
+    const info = overlayInfo(current);
+    ui.resize.hidden = !info.scaled;
+    ui.scaleHint.textContent = info.scaled ? "原寸で編集中です。配置サイズに変換すると元の PNG が置き換わります。" : "";
+    ui.ditherHint.hidden = current.dithering !== true;
+    const limited = current.colorPaletteMode && current.colorPaletteMode !== "all";
+    const check = limited ? paletteStatus({ pixels: stats.colors }, current) : {};
+    ui.paletteWarning.textContent = check.unknown ? "解放済みの色は取得できないため、全色で試算します。" :
+      check.restricted ? "使用色に候補外の色があります。本家では別の色に変換されます。" : "";
+    ui.allowColors.hidden = !check.restricted || current.colorPaletteMode !== "template";
+  }
+
   function refresh(stats, fit, painted = false) {
     const { template: current, frame: image } = historyState.current;
     clearFiles();
@@ -152,19 +168,22 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     ui.png.href = current.image.dataUrl;
     ui.png.download = fileStem(current) + ".png";
     colors.update(stats);
+    refreshOptions(current, stats);
     if (painted) return;
     edit(fit);
     if (layer) layout();
   }
 
-  function commit(create, { merged, stroke, patch } = {}) {
+  function commit(create, { merged, stroke, patch, converted, footprint } = {}) {
     return run("編集を反映中…", async () => {
       const before = frame(), next = stroke ? before : create(before);
       if (!stroke && next === before) return "変更はありません";
       let stats, output;
       try {
         stats = strokeStats(next, historyState.current.stats, patch?.changes);
-        output = await toTemplate(historyState.current.template, next, stats, undefined, merged);
+        const source = currentTemplate();
+        const options = converted ? { ...source, dithering: false } : source;
+        output = await prepareTemplate(await toTemplate(options, next, stats, undefined, merged, footprint));
         signal.throwIfAborted();
       } catch (err) {
         if (stroke && !signal.aborted) {
@@ -205,14 +224,47 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
       travel(key === "y" || e.shiftKey ? "redo" : "undo");
     }
   }, { signal });
-  for (const op of ["ccw", "cw", "flipX", "flipY"])
-    ui[op].onclick = () => commit(image => transform(image, op));
+  for (const op of ["ccw", "cw", "flipX", "flipY"]) {
+    ui[op].onclick = () => {
+      // Rotate around the center on the map, not the center of the source PNG.
+      const turn = op === "ccw" || op === "cw";
+      const footprint = turn && overlayInfo(currentTemplate()).scaled ? turnedRect(overlayRect(currentTemplate())) : undefined;
+      commit(image => transform(image, op, footprint), { footprint });
+    };
+  }
   ui.replace.onclick = () => {
     if (mode === "edit") commit(image => replaceColor(image, colors.source, Number(ui.color.value)));
   };
+  ui.resize.onclick = () => commit(image => resizeFrame(image, overlayRect(currentTemplate())));
+  ui.allowColors.onclick = () => run("編集を反映中…", async () => {
+    const source = currentTemplate(), stats = colors.stats;
+    const { indices } = paletteStatus({ pixels: stats.colors }, source);
+    const ids = new Set(source.templateColorIdxs.filter(n => Number.isInteger(n) && n >= 1 && n <= 63));
+    for (const n of indices) ids.add(n);
+    const output = await prepareTemplate({ ...source, templateColorIdxs: [...ids] });
+    checkedSource(JSON.stringify(output));
+    signal.throwIfAborted();
+    historyState.push(historyEntry(frame(), output, stats));
+    refresh(stats, false);
+    onChange(output, stats);
+  });
+  ui.inspectOverlay.onclick = () => run("検査中…", async () => {
+    const current = currentTemplate(), info = overlayInfo(current);
+    if (info.tooLarge || info.sourceTooLarge)
+      throw Error("本家の配置上限を超えています。編集・集計から mod4000 で分割してください。");
+    const rendered = await renderOverlay(resizeFrame(frame(), info), current, signal);
+    signal.throwIfAborted();
+    preview = rendered;
+    const stats = histogram(preview), holes = gaps(preview);
+    display("overlay", "本家の表示: " + info.width + " × " + info.height + " px / " +
+      format(stats.total) + " px / 途切れ候補 " + format(holes.count) + " px");
+    main.show(preview, { marks: holes.marks, fit: true });
+    scroll();
+  });
+  ui.applyOverlay.onclick = () => commit(() => preview, { converted: true });
 
   function offset() {
-    return offsetFor(frame(), layer, ui.align.value,
+    return offsetFor(frame(), layer, ui.align.value === "source" ? "bounds" : ui.align.value,
       anchored() ? basePoint() : point(ui.dx, ui.dy), layerPoint());
   }
 
@@ -223,7 +275,8 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     small.show(layer, { anchor: anchored() && layerPoint(), fit });
     try {
       const pos = offset();
-      const rect = mergeRect(frame(), layer, pos);
+      const project = ui.align.value === "bounds";
+      const rect = mergeRect(project ? overlayRect(currentTemplate()) : frame(), project ? layerRect : layer, pos);
       ui.extent.textContent = "相対位置 (" + pos.x + ", " + pos.y + ") / 合成後 " +
         rect.width + " × " + rect.height + " px";
       ui.preview.disabled = false;
@@ -239,7 +292,7 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     edit();
   }
   ui.discard.onclick = removeLayer;
-  for (const key of ["align", "order", "ax", "ay", "bx", "by", "dx", "dy"])
+  for (const key of ["align", "order", "studioAlpha", "ax", "ay", "bx", "by", "dx", "dy"])
     ui[key].oninput = () => layout();
   ui.choose.onclick = () => {
     display("anchor", "元画像の接続点を押してください");
@@ -254,6 +307,7 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
       const image = await readFrame(next, signal);
       signal.throwIfAborted();
       layer = image;
+      layerRect = overlayRect(next);
       ui.layerName.textContent = next.name + " (" + image.width + " × " + image.height + " px)";
       ui.layer.hidden = false;
       ui.align.value = "bounds";
@@ -278,13 +332,15 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
       ui.fetch.click();
     }
   };
-  ui.preview.onclick = () => {
-    main.cancel();
-    preview = merge(frame(), layer, offset(), ui.order.value === "below");
+  ui.preview.onclick = () => run("検査中…", () => {
+    const project = ui.align.value === "bounds";
+    const base = project ? resizeFrame(frame(), overlayRect(currentTemplate())) : frame();
+    const added = project ? resizeFrame(layer, layerRect) : layer;
+    preview = merge(base, added, offset(), ui.order.value === "below", { studioAlpha: ui.studioAlpha.checked });
     display("preview", "合成プレビュー（未確定）");
     main.show(preview, { fit: true });
     scroll();
-  };
+  });
   ui.confirm.onclick = () => commit(() => preview, { merged: true });
 
   ui.diff.onclick = () => run("差分を計算中…", async () => {
@@ -330,12 +386,12 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     urls.push(link.href);
     ui.parts.append(link);
   }
-  ui.mod.onchange = ui.skipEmpty.onchange = clearFiles;
+  ui.mod.onchange = ui.skipEmpty.onchange = ui.splitMode.onchange = clearFiles;
   ui.split.onclick = () => run("分割中…", async () => {
     clearFiles();
     const current = historyState.current.template;
     const files = await splitFiles(current, frame(), Number(ui.mod.value), signal,
-      (i, total) => status("分割中… " + i + " / " + total), ui.skipEmpty.checked);
+      (i, total) => status("分割中… " + i + " / " + total), ui.skipEmpty.checked, ui.splitMode.value);
     signal.throwIfAborted();
     if (!files.length) {
       ui.parts.textContent = "すべて透明です";
@@ -367,12 +423,18 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     mounts.delete(container);
   }
   mounts.set(container, cleanup);
+  function move(next, stats) {
+    const moved = { ...frame(), ...rectOf(next) };
+    historyState.push(historyEntry(moved, next, stats));
+  }
   run("編集画像を読込中…", async () => {
     parseTemplate(JSON.stringify(template));
     const image = await readFrame(template, signal);
     signal.throwIfAborted();
     const stats = histogram(image);
     historyState = history(historyEntry(image, template, stats));
+    for (const next of moves) move(next, stats);
+    moves.length = 0;
     ui.field.hidden = false;
     refresh(stats, true);
   });
@@ -381,8 +443,7 @@ export function mountEditor(container, template, onChange, setBusy = () => {}, o
     main.cancel();
     // Moving changes only the bounds. The panel already holds the full palette.
     const stats = colors.stats;
-    const moved = { ...frame(), ...rectOf(next) };
-    historyState.push(historyEntry(moved, next, stats));
+    move(next, stats);
     refresh(stats, false);
     return true;
   };

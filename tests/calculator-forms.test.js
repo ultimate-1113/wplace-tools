@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { restoreConditions } from "../form-tools.js";
+import { toPixelCenterURL } from "../world.js";
 
 // Exercise the page entry points without a browser, build, network or real storage.
 function page(t, id, inputs, extra = {}) {
@@ -151,6 +152,52 @@ test("converter keeps zoom zero in both directions and scrolls only for manual, 
   assert.deepEqual(scrolls, [550 - 64]);
 });
 
+test("map converter shares the center choice and still replays the old mode without it", async t => {
+  const urlInput = "https://wplace.live/?lat=25.1662077952603&lng=137.17010709052732&zoom=24";
+  const { get, events, share, submit } = page(t, "convert-form", {
+    modeSelect: "forward", urlInput, zoomInput: "17.5",
+  });
+  const original = location.hash;
+  await import("../ConvertUrl.js?center");
+  const result = () => get("outputLinks").children[0].href;
+  const legacy = result();
+  const centered = toPixelCenterURL(1372154, 8154, 17.5);
+  assert.notEqual(legacy, centered);
+  get("modeSelect").value = "forward-center";
+  submit();
+  assert.equal(result(), centered);
+  const saved = await share();
+  assert.equal(new URLSearchParams(saved.slice(1)).get("modeSelect"), "forward-center");
+  get("modeSelect").value = "reverse-center";
+  get("urlInput").value = centered;
+  submit();
+  assert.equal(get("outputLink2").href, toPixelCenterURL(1804345, 875993, 17.5));
+  for (const [hash, expected] of [[original, legacy], [saved, centered]]) {
+    location.hash = hash;
+    events.hashchange();
+    assert.equal(result(), expected);
+    assert.equal(get("urlInput").value, urlInput);
+  }
+});
+
+test("coordinate results distinguish an exact tile edge from nearby pixels with local index zero", async t => {
+  const { get, submit } = page(t, "coord-form", {
+    urlInput: "https://wplace.live/?lat=4.2149431413906635&lng=90",
+  });
+  await import("../urlCoordinates.js?boundary");
+  assert.equal(get("tileCoord").textContent, "[1536, 1000] (0, 0)");
+  assert.equal(get("tileBoundary").hidden, false);
+  assert.equal(get("centerLink").href, toPixelCenterURL(1536000, 1000000) + "&select=1");
+  for (const [lat, lng, show] of [
+    [0, 90, true], [0, 90.0000000001, false],
+    [4.2149431413906635, 0, true], [4.21494314129, 0, false],
+  ]) {
+    get("urlInput").value = `https://wplace.live/?lat=${lat}&lng=${lng}`;
+    submit();
+    assert.equal(get("tileBoundary").hidden, !show);
+  }
+});
+
 function setZone(t, zone) {
   const previous = process.env.TZ;
   const original = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -161,6 +208,29 @@ function setZone(t, zone) {
     if (previous === undefined) delete process.env.TZ;
   });
 }
+
+test("finish form replays localized counts but does not calculate or share malformed groups as a result", async t => {
+  const { get, submit, share, error } = page(t, "finish-form", {
+    dt1: "2026-12-30T10:00", rem1: "10.020", dt2: "2026-12-30T10:10", rem2: "10\u202f000",
+  });
+  await import("../finishPaint.js?grouped-counts");
+  assert.equal(get("outRate").textContent, "2.000 paint/min");
+  assert.equal(get("outPeople").textContent, "0.8 人");
+  const params = new URLSearchParams((await share()).slice(1));
+  assert.equal(params.get("rem1"), "10.020");
+  assert.equal(params.get("rem2"), "10\u202f000");
+  assert.equal(params.get("run"), "1");
+
+  get("rem1").value = "1,25";
+  get("rem2").value = "1,00";
+  submit();
+  assert.equal(get("result").hidden, true);
+  assert.match(error(), /残りペイント数1が不正/);
+  assert.equal(new URLSearchParams((await share()).slice(1)).has("run"), false);
+  get("rem1").value = "125";
+  submit();
+  assert.match(error(), /残りペイント数2が不正/);
+});
 
 test("finish form replays a repeated hour and changes only an edited observation", async t => {
   setZone(t, "America/New_York");

@@ -6,6 +6,8 @@ import { chromium } from "playwright-core";
 import { prepareDrawing } from "../server/road-spec.js";
 import { toPixelCenterURL } from "../utils.js";
 import { generateRoadWithStats } from "../road.js";
+import { prepareTemplate } from "../template.js";
+import { identifyDrawing } from "../template-id.js";
 
 const url = x => toPixelCenterURL(1024000 + x, 1024000);
 const points = Array.from({ length: 128 }, (_, i) => url(i));
@@ -13,6 +15,8 @@ const ready = ".design-settings button:first-child";
 const key = "rc:roadParams";
 const circle = { kind: "circle", center: url(400), radius: 53 };
 const { template, paintedPx } = generateRoadWithStats(circle);
+// The worker identifies finished drawings before posting them to the page.
+await identifyDrawing(template);
 const draft = JSON.stringify(template);
 const draftKey = "rc:roadDraft";
 const restore = ".draft-actions button:first-of-type";
@@ -520,6 +524,13 @@ test("a rotation must not overwrite a draft saved elsewhere during conversion", 
 test("invalid conditions do not discard a restored drawing or its undo history", t => preserveHistory(t, false));
 test("a failed drawing does not discard a restored drawing or its undo history", t => preserveHistory(t, true));
 
+async function checkLegacyDownload(page, original) {
+  await page.waitForSelector("#download[href]");
+  const read = selector => page.locator(selector).evaluate(async a => (await fetch(a.href)).json());
+  assert.deepEqual(await read("#download"), await prepareTemplate(original));
+  assert.deepEqual(await read('a[download="original.wplace"]'), original);
+}
+
 async function preserveHistory(t, draw) {
   const { page } = await open(t);
   const original = generateRoadWithStats({ kind: "line", start: url(-15), end: url(15) }).template;
@@ -544,8 +555,7 @@ async function preserveHistory(t, draw) {
   assert.ok(await page.isEnabled("#share"));
   await page.click(".studio summary");
   await page.click("[data-id=undo]");
-  await page.waitForSelector("#download[href]");
-  assert.deepEqual(await page.locator("#download").evaluate(async a => (await fetch(a.href)).json()), original);
+  await checkLegacyDownload(page, original);
 }
 
 test("removing and replacing a draft in another tab updates the available actions", async t => {

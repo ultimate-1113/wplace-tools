@@ -101,6 +101,23 @@ try {
   const {urls}=await tool("convert_map_url",{url:india,mode:"reverse"});
   assert.equal(urls.length,2);
   for(let i=0;i<2;i++)assert.equal(await page.getAttribute("#outputLink"+(i+1),"href"),urls[i]);
+  // Native number inputs default to integer steps. Exercise actual validity, not just valueAsNumber.
+  await page.selectOption("#modeSelect", "reverse-center");
+  await page.fill("#urlInput", india + "&zoom=24");
+  await page.fill("#zoomInput", "17.5");
+  await page.click("[type=submit]");
+  const centered = await tool("convert_map_url", { url: india, mode: "reverse", zoom: 17.5, cellCenter: true });
+  assert.notEqual(new URL(centered.urls[0]).searchParams.get("lng"), new URL(urls[0]).searchParams.get("lng"));
+  for (const [i, link] of centered.urls.entries()) {
+    assert.equal(await page.getAttribute("#outputLink" + (i + 1), "href"), link);
+    assert.equal(new URL(link).searchParams.get("zoom"), "17.5");
+  }
+  for (const invalid of ["-0.5", "22.5"]) {
+    await page.fill("#zoomInput", invalid);
+    await page.click("[type=submit]");
+    assert.equal(await page.isVisible("#result"), false);
+    assert.equal(await page.getAttribute("#zoomInput", "aria-invalid"), "true");
+  }
   await page.goto(origin+"/paintCalc");
   const start="https://wplace.live/?lat=2&lng=179",end="https://wplace.live/?lat=0&lng=-179";
   await page.fill("#startUrlInput",start);await page.fill("#endUrlInput",end);

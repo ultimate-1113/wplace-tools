@@ -27,12 +27,14 @@
           <select id="modeSelect" name="mode">
             <option value="forward" selected>地図 → 現地</option>
             <option value="reverse">現地 → 地図</option>
+            <option value="forward-center" data-site-extra>地図 → 現地（マス中心）</option>
+            <option value="reverse-center" data-site-extra>現地 → 地図（マス中心）</option>
           </select>
         </div>
 
         <div class="field">
           <label for="zoomInput">ズーム値</label>
-          <input id="zoomInput" type="number" value="20" inputmode="numeric" />
+          <input id="zoomInput" type="number" value="20" min="0" max="22" step="any" inputmode="decimal" />
         </div>
 
         <!-- 2段目：URL 入力（共通） -->

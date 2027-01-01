@@ -1,4 +1,5 @@
 import { SCALE } from "./world.js";
+import { identifyDrawing } from "./template-id.js";
 
 export const LIMIT = 1500000;
 const PNG_PREFIX = "data:image/png;base64,";
@@ -126,20 +127,45 @@ export function checkedSource(text) {
   return text;
 }
 
-export function parseTemplate(text) {
-  const t = JSON.parse(checkedSource(text));
+function checkedTemplate(t) {
+  if (t?.canvas !== undefined || (typeof t?.id === "string" && t.id.startsWith("personal-hq:")))
+    throw Error("HQ などの専用キャンバスには対応していません。世界地図用の .wplace を選択してください");
   if (
     t?.schemaVersion !== "1" ||
-    typeof t.name !== "string" ||
+    (t.name != null && typeof t.name !== "string") ||
     !t.bounds ||
     !validBounds(t.bounds) ||
     typeof t.image?.dataUrl !== "string" ||
-    !t.image.dataUrl.startsWith(PNG_PREFIX) ||
     ![t.image.width, t.image.height].every(
       (n) => Number.isInteger(n) && n > 0 && n <= SCALE,
     )
   )
     throw Error(".wplace 形式を確認してください");
+  // Legacy files can contain bare PNG Base64. Keep the original text for backup.
+  let dataUrl = t.image.dataUrl.trim();
+  if (!dataUrl.startsWith(PNG_PREFIX)) {
+    if (!dataUrl.startsWith("iVBORw0KGgo"))
+      throw Error("このツールは PNG 画像を含む .wplace のみに対応しています");
+    dataUrl = PNG_PREFIX + dataUrl;
+  }
+  if (dataUrl !== t.image.dataUrl) t = { ...t, image: { ...t.image, dataUrl } };
   if (!validPng(t.image)) throw Error("PNG画像を確認してください");
+  return t.name == null ? { ...t, name: "" } : t;
+}
+
+export function parseTemplate(text) {
+  return checkedTemplate(JSON.parse(checkedSource(text)));
+}
+
+// Only new exports and submissions need Wplace's stricter metadata checks.
+export async function prepareTemplate(template) {
+  let t = checkedTemplate(template);
+  if (typeof t.opacity === "number" && !(t.opacity >= 0 && t.opacity <= 1))
+    throw Error("不透明度（opacity）は 0～1 の範囲で指定してください");
+  if (!t.name.trim()) t = { ...t, name: "template" };
+  if (typeof t.id !== "string" || !t.id) {
+    // Use the same key order for an absent ID and an existing invalid ID.
+    t = await identifyDrawing({ id: "", ...t });
+  }
   return t;
 }

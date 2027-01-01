@@ -3,8 +3,13 @@ let source, objectUrl, key, pending, copied;
 let busy = false, invalid = false, reading = false, selection = 0;
 const el = (id) => document.getElementById(id);
 const share = el("share"), shared = el("shared"), placement = el("placement");
+const notice = document.createElement("div");
+notice.setAttribute("role", "status");
+el("download").parentElement.before(notice);
+let backup, checking = false;
 function syncLinks() {
-  const ready = objectUrl && !busy && !invalid && !reading;
+  const ready = objectUrl && !busy && !invalid && !reading && !checking;
+  notice.inert = !ready;
   if (ready) el("download").href = objectUrl;
   else el("download").removeAttribute("href");
   if (placement) placement.disabled = busy || reading;
@@ -32,6 +37,9 @@ export function invalidate() {
   resetLinks();
 }
 function resetLinks() {
+  notice.replaceChildren();
+  URL.revokeObjectURL(backup);
+  backup = undefined;
   key = source = pending = undefined;
   URL.revokeObjectURL(objectUrl);
   objectUrl = undefined;
@@ -54,7 +62,7 @@ export function show(text, template, updateImage = true, paintedPx) {
   render(text, template, updateImage, paintedPx);
   if (!updateImage) saveDraft(text);
   attachEditor(template, (next, stats, before) => {
-    const updated = JSON.stringify(next);
+    const updated = next === template ? text : JSON.stringify(next);
     resetLinks();
     render(updated, next, true, stats.total);
     saveDraft(updated, before);
@@ -66,11 +74,31 @@ export function show(text, template, updateImage = true, paintedPx) {
 }
 function render(text, template, updateImage, paintedPx) {
   source = text;
-  key = crypto.randomUUID();
+  const token = key = crypto.randomUUID();
   objectUrl = URL.createObjectURL(
     new Blob([text], { type: "application/json" }),
   );
   if (updateImage) el("preview").src = template.image.dataUrl;
+  checking = !template.name.trim() || typeof template.id !== "string" || !template.id;
+  import("./overlay-notice.js").then(async ({ checkOutput }) => {
+    const { notes, replacement } = await checkOutput(template);
+    if (token !== key) return;
+    notice.replaceChildren(...notes);
+    if (replacement) {
+      const link = document.createElement("a");
+      link.href = backup = objectUrl;
+      link.download = "original.wplace";
+      link.textContent = "原本を保存";
+      notice.append(link);
+      objectUrl = URL.createObjectURL(new Blob([replacement], { type: "application/json" }));
+    }
+  }).catch(error => {
+    if (token === key) notice.textContent = error.message;
+  }).finally(() => {
+    if (token !== key) return;
+    checking = false;
+    syncLinks();
+  });
   const count = el("painted");
   if (count) {
     count.hidden = paintedPx == null;

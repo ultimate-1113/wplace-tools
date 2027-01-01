@@ -268,6 +268,38 @@ test("dateline selection and both routes use the same whole-cell threshold", () 
   assert.equal(paintAmount(c, a, 5, 1, false).dx, SCALE - 2);
 });
 
+test("paint estimates exclude both endpoints of a straight one-pixel road", () => {
+  const start = { worldX: 10, worldY: 10 };
+  for (const distance of [1, 2]) {
+    const end = { worldX: 10 + distance, worldY: 10 };
+    assert.equal(paintAmount(start, end, 1, 0).requiredPx, distance - 1);
+    assert.equal(paintAmount(end, start, 1, 0).requiredPx, distance - 1);
+  }
+});
+
+test("remaining paint accepts plain digits or consistent three-digit groups", () => {
+  assert.equal(readIntLike("0"), 0);
+  assert.equal(readIntLike(" 0010020 "), 10020);
+  assert.equal(readIntLike("9,007,199,254,740,991"), Number.MAX_SAFE_INTEGER);
+  for (const sep of [",", ".", " ", "\u00a0", "\u202f"]) {
+    assert.equal(readIntLike("10" + sep + "020"), 10020);
+    assert.equal(readIntLike(["1", "234", "567"].join(sep)), 1234567);
+  }
+  for (const input of [
+    "", " ", "1,25", "1,00", "1.25", "0.125", ",123", "123,", "1,,000", "1234,567",
+    "1,234.567", "1 234\u202f567", "1  000", "1\t000", "1,000.50", "-1", "1e3",
+    "9,007,199,254,740,992", "9007199254740993",
+  ]) assert.ok(Number.isNaN(readIntLike(input)), JSON.stringify(input));
+});
+
+test("the painter estimate uses 100 px per 42 minutes without changing the observed rate or finish", () => {
+  const r = calcFinishFromTwoPoints("2026-12-30T10:00", 40, "2026-12-30T10:10", 20);
+  assert.equal(r.ratePerMin, 2);
+  assert.equal(r.onePersonRate, 100 / 42);
+  assert.equal(r.people, 0.84);
+  assert.equal(formatDateTimeYMDHM(r.finishDate), "2026/12/30 10:20");
+});
+
 test("finish estimates preserve reversed date/count pairs and reject stalled progress", () => {
   const early = "2026-04-01T12:00", late = "2026-04-01T13:00";
   const r = calcFinishFromTwoPoints(late, 600, early, readIntLike("1,200"));

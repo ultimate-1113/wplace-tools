@@ -1,13 +1,12 @@
 import "./menu.js";
 import { show, message, submitTemplate, invalidPlacement, readingTemplate } from "./template-view.js";
-import { LIMIT, checkedSource, parseTemplate } from "./template.js";
 import { placeTemplate } from "./placement.js";
 import { initCatalog, loadCatalog } from "./catalog.js";
 import { onRestore, saveDraft, draftSnapshot } from "./studio.js";
 const placement = document.getElementById("placement");
 const note = document.getElementById("publishNote");
-let original, position, typing;
-function openTemplate(text, template = parseTemplate(text)) {
+let original, position, typing, codec;
+function openTemplate(text, template = codec.parseTemplate(text)) {
   show(text, template);
   // Keep restore accessible before opening, then put save feedback below the
   // controls so committing a typed placement on blur can't move the click target.
@@ -39,7 +38,7 @@ function applyPlacement(event) {
     // A partially typed longitude can already be valid. Commit one move, not one per digit.
     invalidPlacement(typing && position !== next);
     if (!typing && position !== next) {
-      show(checkedSource(JSON.stringify(template)), template, false);
+      show(codec.checkedSource(JSON.stringify(template)), template, false);
       position = next;
     }
     message(`設置地点（中心）: (${x}, ${y})`);
@@ -91,15 +90,16 @@ function openLocal(text, template, input) {
   note.hidden = true;
   clearPublished();
 }
-onRestore((text, isCurrent) => {
-  version++;
+onRestore(async (text, isCurrent) => {
+  const token = ++version;
   try {
-    const template = parseTemplate(text);
-    if (!isCurrent()) return false;
+    codec ??= await import("./template.js");
+    if (token !== version || !isCurrent()) return false;
+    const template = codec.parseTemplate(text);
     openLocal(text, template);
     return true;
   } finally {
-    finishReading();
+    if (token === version) finishReading();
   }
 });
 upload.onchange = png.onchange = async event => {
@@ -111,6 +111,8 @@ upload.onchange = png.onchange = async event => {
   readingTemplate(true);
   syncPublish();
   try {
+    codec ??= await import("./template.js");
+    if (token !== version) return;
     if (input === png) {
       const before = draftSnapshot();
       const { importPng } = await import("./editor.js");
@@ -121,10 +123,10 @@ upload.onchange = png.onchange = async event => {
       saveDraft(text, before);
       return;
     }
-    if (file.size > LIMIT) throw Error("アップロード上限は1.5 MBです");
+    if (file.size > codec.LIMIT) throw Error("アップロード上限は1.5 MBです");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
     if (token !== version) return;
-    openLocal(text, parseTemplate(text), input);
+    openLocal(text, codec.parseTemplate(text), input);
   } catch (err) {
     if (token === version) message(err.message);
   } finally {
@@ -155,7 +157,7 @@ publish.onclick = async () => {
     let text = entry.text;
     if (neutral) {
       const { neutralSource } = await import("./neutral.js");
-      text = checkedSource(await neutralSource(text));
+      text = codec.checkedSource(await neutralSource(text));
     }
     if (!current()) return;
     const url = await submitTemplate(text, entry.key, true, current, neutral);
@@ -180,7 +182,8 @@ async function loadTemplate() {
   if (!response.ok) throw Error("テンプレートが見つかりません");
   const flag = response.headers.get("X-Template-Official");
   const listed = response.headers.get("X-Template-Listed");
-  const text = await response.text();
+  const [text, parser] = await Promise.all([response.text(), import("./template.js")]);
+  codec = parser;
   const image = version === 0 ? openTemplate(text).image.dataUrl : null;
   return { image, official: flag === "1" ? true : flag === "0" ? false : undefined,
     listed: listed === "1" ? true : listed === "0" ? false : undefined };

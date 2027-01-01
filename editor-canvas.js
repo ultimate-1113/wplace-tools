@@ -422,7 +422,7 @@ export function createView(canvas, signal, { tool, pick, hover, commit, zoomed, 
       drag = { mode: config.mode, start: at, id: e.pointerId, rect,
         pending: touch ? { ...point, last: at, path: [] } : null,
         mirrorY: ["y", "both", "point"].includes(config.symmetry),
-        stroke: beginStroke(frame, config.color, config.symmetry) };
+        stroke: beginStroke(frame, config.color, config.symmetry, { wplaceLine: config.wplaceLine }) };
       onStroke?.(true);
     }
     if (!touch) canvas.setPointerCapture(e.pointerId);

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { crc32, deflateSync, inflateSync } from "node:zlib";
 import { generateRoad } from "../road.js";
 import { palette } from "../palette.js";
+import { overlayFrame } from "../overlay-colors.js";
 import { parseTemplate, LIMIT } from "../template.js";
 import { SCALE, toWplaceURL } from "../utils.js";
 import { importPng } from "../editor.js";
@@ -385,10 +386,46 @@ test("PNG filters, packed samples, transparency key, 16-bit and Adam7 scan order
   assert.deepEqual(await pixels(png(3, 2, 2, 3, 0, [0, 0b00011011, 2, 0],
     [chunk("PLTE", [0,0,0, 1,1,1, 2,2,2])])), [0, 1, 2, 0, 1, 2].map(rgba));
   assert.deepEqual(await pixels(png(1, 1, 16, 4, 0, [0, 255, 255, 128, 0])), [0xffffff80]);
-  assert.deepEqual(await pixels(png(2, 1, 16, 4, 0, [0, 0, 0, 0, 1, 0, 0, 255, 254])), [1, 254]);
+  assert.deepEqual(await pixels(png(2, 1, 16, 4, 0, [0, 0, 0, 0, 1, 0, 0, 255, 254])), [0, 255]);
   assert.deepEqual(await pixels(png(3, 3, 8, 0, 1, [
     0, 1, 0, 3, 0, 7, 9, 0, 2, 0, 8, 0, 4, 5, 6,
   ])), [1, 2, 3, 4, 5, 6, 7, 8, 9].map(rgba));
+});
+
+test("16-bit imports keep the original PNG and high-byte alpha through two saved flips", async () => {
+  const rows = Buffer.alloc(256 * (1 + 256 * 4));
+  for (let alpha = 0; alpha < 65536; alpha++)
+    rows.writeUInt16BE(alpha, 4 * alpha + (alpha >>> 8) + 3);
+  const file = png(256, 256, 16, 4, 0, rows);
+  let template = await importPng(file);
+  assert.deepEqual(bytes(template), Buffer.from(await file.arrayBuffer()));
+  let frame = await readFrame(template);
+  assert.equal(frame.pixels[4000], 15);
+  assert.equal(frame.pixels[4095], 15);
+  assert.equal(frame.pixels[4096], 16);
+  const original = frame.pixels.slice();
+  for (let i = 0; i < 2; i++) {
+    assert.equal(histogram(overlayFrame(frame, template)).total, 61440);
+    const next = transform(frame, "flipX");
+    template = await toTemplate(template, next, histogram(next));
+    frame = await readFrame(template);
+  }
+  assert.deepEqual(frame.pixels, original);
+  assert.equal(histogram(overlayFrame(frame, template)).total, 61440);
+});
+
+test("16-bit RGB uses high bytes but transparency keys compare the full samples", async () => {
+  const key = [0, 255, 1, 255, 254, 0];
+  const file = png(2, 1, 16, 2, 0, [0, ...key, 0, 254, 1, 255, 254, 0], [chunk("tRNS", key)]);
+  const frame = await readFrame(await importPng(file));
+  assert.deepEqual([...frame.pixels], [0, 0x0001feff]);
+});
+
+test("only blank PNG stems use the fallback template name", async () => {
+  const file = png(1, 1, 8, 0, 0, [0, 255]);
+  for (const name of [".png", "   .PNG", "\u3000.png"])
+    assert.equal((await importPng(new File([file], name))).name, "PNG");
+  assert.equal((await importPng(new File([file], " old name .png"))).name, " old name ");
 });
 
 async function checkPng(file) {
@@ -742,7 +779,7 @@ if (process.env.EDITOR_BROWSER === "1") test("lazy details host, canvas, merge, 
       return route.fulfill({ json: official });
     }
     if (pathname === "/fflate.js") return route.fulfill({ path: "node_modules/fflate/esm/browser.js" });
-    if (/^\/(editor(-[a-z]+)?|palette|template|utils|world)\.js$|^\/(tools|style|studio|editor)\.css$/.test(pathname))
+    if (/^\/(editor(-[a-z]+)?|overlay-(colors|geometry)|palette|template(-id)?|utils|world)\.js$|^\/(tools|style|studio|editor)\.css$/.test(pathname))
       return route.fulfill({ path: pathname.slice(1) });
     return route.abort();
   });

@@ -1,5 +1,5 @@
-import { MOD_CHUNK, MOD_TILE, ZOOM_BASE, SCALE, checkWorld, parseWplaceURL, worldToLatLng, llzToWorldPixel, toLocal, toWplaceURL, worldPixelFromURL } from "./world.js";
-export { worldPixelFromURL, toPixelCenterURL } from "./world.js";
+import { MOD_CHUNK, MOD_TILE, ZOOM_BASE, SCALE, checkWorld, parseWplaceURL, worldToLatLng, llzToWorldPixel, toLocal, toWplaceURL, toPixelCenterURL, worldPixelFromURL } from "./world.js";
+export { worldPixelFromURL, toPixelCenterURL };
 
 const MAP_CHUNK = 13;                 // 道路地図の1チャンク単位
 const MAP_SCALE = MAP_CHUNK * (2 ** ZOOM_BASE); // = 6656 map幅を world(px) に換算
@@ -12,7 +12,7 @@ const WEST_INDIA_X = /* @__PURE__ */ llzToWorldPixel(0, 61.171962559277304).worl
 const EAST_INDIA_X = /* @__PURE__ */ llzToWorldPixel(0, 89.29696255927732).worldX; //https://wplace.live/?lat=21.81883150101222&lng=89.29696255927732&zoom=15
 
 // ===== 道路地図URL → wplace世界URL =====
-function roadUrlToWplaceUrl(roadUrl, outZoom = 15) {
+function roadUrlToWplaceUrl(roadUrl, outZoom = 15, cellCenter = false) {
   const { worldX, worldY } = worldPixelFromURL(roadUrl);
   if (!isRoadCell(worldX, worldY)) {
     throw new Error("入力URLは道路地図範囲外です。");
@@ -22,12 +22,15 @@ function roadUrlToWplaceUrl(roadUrl, outZoom = 15) {
   const ratio = SCALE / MAP_SCALE;
   const margin = 0.5 / ratio;
   function offset(value, origin) {
+    // 本家で共有し直しても同じ現地を指すよう、中心モードだけマス内の位置を固定する。
+    if (cellCenter) value = Math.floor(value) + 0.5;
     const cell = Math.floor(value) - Math.floor(origin);
     return Math.max(cell + margin, Math.min(value - origin + 0.5, cell + 1 - margin));
   }
   const dx = offset(worldX, ORIGIN.worldX);
   const dy = offset(worldY, ORIGIN.worldY);
-  return toWplaceURL((dx < 0 ? dx + MAP_SCALE : dx) * ratio, dy * ratio, outZoom);
+  const link = cellCenter ? toPixelCenterURL : toWplaceURL;
+  return link((dx < 0 ? dx + MAP_SCALE : dx) * ratio, dy * ratio, outZoom);
 }
 
 // 隅の URL は境界線ではなくマスを指す。緯度への逆投影誤差に依存しない。
@@ -43,7 +46,7 @@ function isWithinRoadMapBounds(urlStr) {
 }
 
 // ===== wplace世界URL → 道路地図URL（逆変換） =====
-function wplaceUrlToRoadUrls(urlStr, outZoom = 15) {
+function wplaceUrlToRoadUrls(urlStr, outZoom = 15, cellCenter = false) {
   const { worldX: W, worldY: Z } = worldPixelFromURL(urlStr);
 
   // wplace → map 相似縮小
@@ -52,10 +55,11 @@ function wplaceUrlToRoadUrls(urlStr, outZoom = 15) {
 
   // インドの重複区間は右・左の順で、順変換もできる列だけを返す。
   const results = [];
+  const link = cellCenter ? toPixelCenterURL : toWplaceURL;
   for (const cx of [bx, bx - MAP_SCALE]) {
     const rWorldX = ORIGIN.worldX + cx;
     const rWorldY = ORIGIN.worldY + by;
-    if (isRoadCell(rWorldX, rWorldY)) results.push(toWplaceURL(rWorldX, rWorldY, outZoom));
+    if (isRoadCell(rWorldX, rWorldY)) results.push(link(rWorldX, rWorldY, outZoom));
   }
 
   if (!results.length) {

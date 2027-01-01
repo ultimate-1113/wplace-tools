@@ -400,6 +400,75 @@ async function rpc(env, source, headers, { name = "share_template", ...extra } =
   return (await mcpRequest(env, "tools/call", params, headers)).result;
 }
 
+test("REST and MCP publish the same repaired file and reuse its ID on retries", async t => {
+  const { DB, original, env, submit, call } = setup(t);
+  const input = JSON.parse(original);
+  delete input.id;
+  input.name = "\u3000";
+  input.image.dataUrl = input.image.dataUrl.split(",")[1];
+  const body = JSON.stringify(input), key = uuid();
+  const r = await submit(body, { "Idempotency-Key": key });
+  assert.equal(r.status, 200);
+  const { id } = await r.json();
+  const stored = await get(DB, id), file = JSON.parse(stored);
+  assert.ok(file.id && file.name.trim());
+  assert.equal(file.image.dataUrl, "data:image/png;base64," + input.image.dataUrl);
+  assert.equal((await rpc(env, body, {}, { name: "upload_template", requestKey: key })).structuredContent.id, id);
+  assert.equal((await rpc(env, stored, {}, { name: "upload_template" })).structuredContent.id, id);
+  const link = (await rpc(env, body)).structuredContent.id;
+  assert.notEqual(link, id);
+  assert.equal(await get(DB, link), stored);
+  const png = await call("templates/" + link + "?format=png");
+  assert.deepEqual(Buffer.from(await png.arrayBuffer()), Buffer.from(input.image.dataUrl, "base64"));
+});
+
+test("new shares reject invalid opacity, but legacy GET and MCP downloads preserve original bytes", async t => {
+  const { sql, env, submit, original, call } = setup(t);
+  const body = JSON.stringify({ ...JSON.parse(original), id: "", opacity: 1.1 }, null, 2);
+  const response = await submit(body);
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /opacity/);
+  for (const options of [{}, { name: "upload_template", hideLocation: true }]) {
+    const result = await rpc(env, body, {}, options);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /opacity/);
+  }
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM template_retries").get().n, 0);
+  sql.prepare("UPDATE templates SET source=? WHERE id=?").run(body, official);
+  const { result } = await mcpRequest(env, "tools/call", { name: "get_template", arguments: { id: official } });
+  assert.equal(result.structuredContent.source, body);
+  const path = "templates/" + official;
+  assert.equal(result.structuredContent.download, origin + "/api/" + path + "?download=1");
+  for (const suffix of ["", "?download=0", "?download=1"]) {
+    const file = await call(path + suffix);
+    assert.equal(file.headers.get("Content-Disposition"),
+      suffix === "?download=1" ? 'attachment; filename="template.wplace"' : null);
+    assert.equal(await file.text(), body);
+  }
+  const preview = await call(path + "?download=1&format=png");
+  assert.equal(preview.headers.get("Content-Type"), "image/png");
+  assert.equal(preview.headers.get("Content-Disposition"), null);
+});
+
+test("ID repair cannot push a new REST or MCP share past the UTF-8 limit", async t => {
+  const { env, submit, original, DB } = setup(t);
+  const input = { ...JSON.parse(original), id: "", extra: "" };
+  input.extra = "x".repeat(LIMIT - 36 - Buffer.byteLength(JSON.stringify(input)));
+  const body = JSON.stringify(input);
+  const { id } = await (await submit(body, {}, false)).json();
+  assert.equal(Buffer.byteLength(await get(DB, id)), LIMIT);
+  assert.equal((await rpc(env, body)).structuredContent.id, id);
+  input.extra += "x";
+  const overflow = JSON.stringify(input);
+  assert.ok(Buffer.byteLength(overflow) < LIMIT);
+  const response = await submit(overflow);
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /1\.5 MB/);
+  const result = await rpc(env, overflow);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /1\.5 MB/);
+});
+
 test("MCP resource reads distinguish hidden and deleted templates from DB errors in both protocols", async t => {
   const { DB, env, sql, source } = setup(t);
   const body = source("shared"), id = await share(DB, body, uuid());

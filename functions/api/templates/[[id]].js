@@ -21,6 +21,9 @@ export async function onRequest({ request, params, env }) {
       return new Response(source, {
         headers: {
           "Content-Type": "application/json; charset=utf-8",
+          ...(query.get("download") === "1" && {
+            "Content-Disposition": 'attachment; filename="template.wplace"',
+          }),
           "X-Content-Type-Options": "nosniff",
           "X-Template-Official": String(official),
           "X-Template-Listed": official || listed ? "1" : "0",

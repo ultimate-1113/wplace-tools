@@ -1,4 +1,5 @@
-import { MOD_TILE, MOD_CHUNK, SCALE, llzToWorldPixel, worldToLatLng } from "./world.js";
+import { MOD_TILE, MOD_CHUNK, SCALE, worldToLatLng } from "./world.js";
+import { overlayRect } from "./overlay-geometry.js";
 
 export const MAX_PIXELS = 4194304;
 export const MAX_CACHED_COLORS = 4096;
@@ -18,11 +19,26 @@ export function boundsOf({ x, y, width, height }) {
   return { north: nw.lat, west: nw.lng, south: se.lat, east: se.lng };
 }
 
-export function rectOf({ bounds, image: { width, height } }) {
+// Native PNG dimensions must be used for decoding, not its map footprint.
+export function rectOf(template) {
+  const { width, height } = template.image;
   checkSize(width, height);
-  const { worldX, worldY } = llzToWorldPixel(bounds.north, bounds.west);
-  // The official 97px overlay starts exactly between two cells, up to projection noise.
-  return { x: Math.round(worldX + 1e-7), y: Math.round(worldY + 1e-7), width, height };
+  const { x, y } = overlayRect(template);
+  return { x, y, width, height };
+}
+
+export function resizeFrame(frame, { x, y, width, height }) {
+  checkSize(frame.width, frame.height);
+  checkSize(width, height);
+  if (width === frame.width && height === frame.height)
+    return x === frame.x && y === frame.y ? frame : { ...frame, x, y };
+  const pixels = new Uint32Array(width * height);
+  for (let row = 0; row < height; row++) {
+    const start = Math.floor(row * frame.height / height) * frame.width;
+    for (let col = 0; col < width; col++)
+      pixels[row * width + col] = frame.pixels[start + Math.floor(col * frame.width / width)];
+  }
+  return { x, y, width, height, pixels };
 }
 
 export function sameRect(a, b) {
@@ -108,15 +124,16 @@ function sortedHistogram(pixels) {
   return { total, partial, colors, counts };
 }
 
-export function transform(frame, op) {
+export function turnedRect({ x, y, width, height }) {
+  const dx = Math.floor(width / 2) - Math.floor(height / 2);
+  return { x: x + dx, y: y - dx, width: height, height: width };
+}
+
+export function transform(frame, op, footprint) {
   const { x, y, width: w, height: h, pixels } = frame;
   const turn = op === "cw" || op === "ccw";
-  const rect = turn ? {
-    x: x + Math.floor(w / 2) - Math.floor(h / 2),
-    y: y + Math.floor(h / 2) - Math.floor(w / 2),
-    width: h, height: w,
-  } : { x, y, width: w, height: h };
-  if (turn && w !== h) boundsOf(rect);
+  const rect = turn ? footprint || turnedRect(frame) : { x, y, width: w, height: h };
+  if (turn && (w !== h || footprint)) boundsOf(rect);
   const output = new Uint32Array(pixels.length);
   for (let row = 0; row < h; row++) {
     for (let col = 0; col < w; col++) {
@@ -131,7 +148,7 @@ export function transform(frame, op) {
       output[dest] = pixels[row * w + col];
     }
   }
-  return { ...rect, pixels: output };
+  return { ...rect, width: turn ? h : w, height: turn ? w : h, pixels: output };
 }
 
 export function replaceColor(frame, from, to) {
@@ -147,11 +164,10 @@ export function inside({ width, height }, { x, y }) {
 }
 
 // Only the in-progress stroke is mutable. Interpolate skipped pointer samples.
-export function drawLine(frame, start, end, color, symmetry, record) {
+export function drawLine(frame, start, end, color, symmetry, record, { wplaceLine = false } = {}) {
   if (!inside(frame, start) || !inside(frame, end)) return false;
   const { width, height, pixels } = frame;
   const dx = end.x - start.x, dy = end.y - start.y;
-  const steps = Math.max(1, Math.abs(dx), Math.abs(dy));
   let changed = false;
   function put(x, y) {
     const i = y * width + x;
@@ -160,13 +176,29 @@ export function drawLine(frame, start, end, color, symmetry, record) {
     changed = true;
     pixels[i] = color;
   }
-  for (let i = 0; i <= steps; i++) {
-    const x = start.x + Math.round(dx * i / steps), y = start.y + Math.round(dy * i / steps);
+  function stamp(x, y) {
     const rx = width - 1 - x, ry = height - 1 - y;
     put(x, y);
     if (symmetry === "x" || symmetry === "both") put(rx, y);
     if (symmetry === "y" || symmetry === "both") put(x, ry);
     if (symmetry === "point" || symmetry === "both") put(rx, ry);
+  }
+  if (wplaceLine) {
+    // Studio's inclusive Bresenham ties step toward the end, even when moving left or up.
+    const ax = Math.abs(dx), ay = Math.abs(dy);
+    const sx = Math.sign(dx), sy = Math.sign(dy);
+    let { x, y } = start, error = ax - ay;
+    for (;;) {
+      stamp(x, y);
+      if (x === end.x && y === end.y) break;
+      const twice = 2 * error;
+      if (twice >= -ay) { error -= ay; x += sx; }
+      if (twice <= ax) { error += ax; y += sy; }
+    }
+  } else {
+    const steps = Math.max(1, Math.abs(dx), Math.abs(dy));
+    for (let i = 0; i <= steps; i++)
+      stamp(start.x + Math.round(dx * i / steps), start.y + Math.round(dy * i / steps));
   }
   return changed;
 }
@@ -181,7 +213,7 @@ function swapPixels(pixels, changes) {
   }
 }
 
-export function beginStroke(frame, color, symmetry) {
+export function beginStroke(frame, color, symmetry, options) {
   const { pixels } = frame;
   let data = new Uint32Array(32), used = 0, snapshot;
   function record(index, old) {
@@ -201,7 +233,7 @@ export function beginStroke(frame, color, symmetry) {
     data[used++] = old;
   }
   return {
-    draw(from, to) { drawLine(frame, from, to, color, symmetry, record); },
+    draw(from, to) { drawLine(frame, from, to, color, symmetry, record, options); },
     reset() {
       if (snapshot) pixels.set(snapshot.pixels);
       else swapPixels(pixels, data.subarray(0, used));
@@ -234,19 +266,27 @@ export function mergeRect(base, layer, { x, y }) {
   return rect;
 }
 
-export function merge(base, layer, offset, behind = false) {
+export function merge(base, layer, offset, behind = false, { studioAlpha = false } = {}) {
   const rect = mergeRect(base, layer, offset);
   const pixels = new Uint32Array(rect.width * rect.height);
   const dx = base.x - rect.x, dy = base.y - rect.y;
+  // Studio imports each layer with binary alpha before stacking, not after.
+  function studioPixel(color) {
+    return (color & 255) < 128 ? 0 : color | 255;
+  }
   for (let y = 0; y < base.height; y++) {
     const start = y * base.width;
-    pixels.set(base.pixels.subarray(start, start + base.width), (dy + y) * rect.width + dx);
+    const dest = (dy + y) * rect.width + dx;
+    if (studioAlpha) {
+      for (let x = 0; x < base.width; x++) pixels[dest + x] = studioPixel(base.pixels[start + x]);
+    } else pixels.set(base.pixels.subarray(start, start + base.width), dest);
   }
   // Overlay by cell, not alpha blending: never invent a non-palette color.
   for (let y = 0; y < layer.height; y++) {
     let dest = (dy + offset.y + y) * rect.width + dx + offset.x;
     for (let x = 0; x < layer.width; x++, dest++) {
-      const color = layer.pixels[y * layer.width + x];
+      const raw = layer.pixels[y * layer.width + x];
+      const color = studioAlpha ? studioPixel(raw) : raw;
       if (color && (!behind || !pixels[dest])) pixels[dest] = color;
     }
   }

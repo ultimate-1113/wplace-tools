@@ -1,6 +1,8 @@
-import { LIMIT, parseTemplate } from "./template.js";
-import { crop, histogram, splitRects } from "./editor-core.js";
+import { LIMIT, parseTemplate, prepareTemplate } from "./template.js";
+import { crop, histogram, resizeFrame, splitRects } from "./editor-core.js";
 import { toTemplate } from "./editor-png.js";
+import { overlayRect } from "./overlay-geometry.js";
+import { renderOverlay } from "./overlay-colors.js";
 
 export function templateId(input) {
   const value = input.trim(), valid = /^[A-Za-z0-9_-]{16}$/;
@@ -46,7 +48,14 @@ export function fileStem(template) {
   return template.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 60) || "template";
 }
 
-export async function splitFiles(template, frame, mod, signal, progress, skipEmpty = false) {
+export async function splitFiles(template, frame, mod, signal, progress, skipEmpty = false, mode = "source") {
+  signal.throwIfAborted();
+  if (mode !== "source") frame = resizeFrame(frame, overlayRect(template));
+  if (mode === "overlay") {
+    // Error diffusion must not restart at tile boundaries.
+    frame = await renderOverlay(frame, template, signal);
+    template = { ...template, dithering: false };
+  }
   const rects = splitRects(frame, mod);
   const tooMany = "一度の分割は 64 ファイルまでです。分割単位を大きくしてください。";
   if (!skipEmpty && rects.length > 64) throw Error(tooMany);
@@ -61,7 +70,7 @@ export async function splitFiles(template, frame, mod, signal, progress, skipEmp
     if (files.length >= 64) throw Error(tooMany);
     const tile = Math.floor(rect.x / mod) + "_" + Math.floor(rect.y / mod);
     const name = fileStem(template) + "_mod" + mod + "_" + tile;
-    const next = await toTemplate(template, part, stats, name);
+    const next = await prepareTemplate(await toTemplate(template, part, stats, name));
     const bytes = new TextEncoder().encode(JSON.stringify(next));
     size += bytes.length;
     if (size > 12000000) throw Error("分割ファイルの合計が 12 MB を超えます");

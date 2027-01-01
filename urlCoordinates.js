@@ -1,6 +1,6 @@
 import './menu.js';
 import { setupCalculator } from './form-tools.js';
-import { worldPixelFromURL, summarizePointDetailed } from './map-tools.js';
+import { MOD_TILE, worldPixelFromURL, summarizePointDetailed, toPixelCenterURL } from './map-tools.js';
 const form = document.getElementById("coord-form");
 
 setupCalculator(form, "URL解析エラー: ", () => {
@@ -18,6 +18,11 @@ setupCalculator(form, "URL解析エラー: ", () => {
 
   document.getElementById("tileCoord").textContent =
     `[${pxInfo.tileX}, ${pxInfo.tileY}] (${pxInfo.tLocalX}, ${pxInfo.tLocalY})`;
+
+  // Only exact tile edges can differ from Wplace's pixel lookup, not every local 0.
+  const edge = pxInfo.worldX % MOD_TILE === 0 || pxInfo.worldY % MOD_TILE === 0;
+  document.getElementById("tileBoundary").hidden = !edge;
+  if (edge) document.getElementById("centerLink").href = toPixelCenterURL(worldX, worldY) + "&select=1";
 
   document.getElementById("debug").textContent =
     [

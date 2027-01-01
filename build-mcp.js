@@ -24,6 +24,8 @@ export async function buildGuide(css) {
       <p>クライアントで tools/list を取得し、tools/call にツール名と引数を渡してください。</p>
       <pre>{"name":"generate_road","arguments":{"kind":"circle","radius":50,"center":"https://wplace.live/?lat=0&amp;lng=0"}}</pre>
       <p>直線には start と end、連続道路には points と corner、ジャンクションには center と radius を指定します。角度は真北から時計回りです。</p>
+      <p>convert_map_url の zoom は 0～22 の小数に対応します。cellCenter を true にするとマス中心基準です。省略時はマス内の位置を保持します。</p>
+      <p>overlay は本家での配置範囲です。tooLarge または sourceTooLarge の場合は編集画面で分割し、clipped の場合は緯度 ±85° に収まるように移動してください。get_template の download から .wplace を保存できます。</p>
       <p>calculate_paint の requiredPx は両端を除いた区間の見積もりです。generate_road の paintedPx は縁や端部を含む作図画像の非透明画素数で、現地で塗り終えた分は差し引きません。</p>
       <p>作図リンクは地点 URL ではなくマスの座標を含みます。リンクを渡した相手は位置を確認できます。</p>
       <p>list_templates の次ページは nextCursor の値を cursor に渡し、検索条件を維持して offset を省きます。nextCursor が null なら最終ページです。</p>

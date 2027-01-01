@@ -637,7 +637,7 @@ if (process.env.EDITOR_BROWSER === "1") test("Chrome touch pinch cancels an eras
     if (pathname === "/") return route.fulfill({ contentType: "text/html", body: `
       <!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
       <body style="margin:0"><canvas width="308" height="308" style="touch-action:none"></canvas>` });
-    if (/^\/(editor-canvas|editor-core|utils|world)\.js$/.test(pathname))
+    if (/^\/(editor-canvas|editor-core|overlay-geometry|utils|world)\.js$/.test(pathname))
       return route.fulfill({ path: pathname.slice(1) });
     return route.abort();
   });

@@ -40,7 +40,8 @@ async function mockCatalog(t, items) {
     if (["/junctionTemplates.js", "/catalog.js", "/moderation.js", "/template-view.js", "/template.js",
       "/placement.js", "/studio.js", "/studio.css", "/utils.js", "/world.js", "/tools.css", "/style.css",
       "/neutral.js", "/template-id.js", "/palette.js", "/editor.js", "/editor-core.js", "/editor.css",
-      "/editor-io.js", "/editor-panel.js", "/editor-canvas.js", "/editor-png.js"].includes(pathname))
+      "/editor-io.js", "/editor-panel.js", "/editor-canvas.js", "/editor-png.js",
+      "/overlay-geometry.js", "/overlay-colors.js", "/overlay-notice.js"].includes(pathname))
       return route.fulfill({ path: pathname.slice(1) });
     if (pathname === "/menu.js") return route.fulfill({ contentType: "text/javascript", body: "" });
     if (pathname === "/api/templates")

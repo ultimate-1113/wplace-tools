@@ -16,6 +16,7 @@ import { HttpError } from "../server/http.js";
 import { LIMIT, checkedSource } from "../template.js";
 import { guardSubmission } from "../server/submission.js";
 import { neutralSource } from "../neutral.js";
+import { overlayInfo } from "../overlay-geometry.js";
 const point = core.worldPixelFromURL;
 function submissionSource(source) {
   // Match REST's UTF-8 decoder: count the BOM toward the limit, then remove just one.
@@ -73,13 +74,14 @@ export function server(db, origin, guard) {
     {
       url,
       mode: z.enum(["forward", "reverse"]).default("forward"),
-      zoom: z.number().default(20),
+      zoom: z.number().min(0).max(22).default(20),
+      cellCenter: z.boolean().default(false).describe("本家で再共有する場合はマス中心を基準に変換"),
     },
     (p) => ({
       urls:
         p.mode === "forward"
-          ? [core.roadUrlToWplaceUrl(p.url, p.zoom)]
-          : core.wplaceUrlToRoadUrls(p.url, p.zoom),
+          ? [core.roadUrlToWplaceUrl(p.url, p.zoom, p.cellCenter)]
+          : core.wplaceUrlToRoadUrls(p.url, p.zoom, p.cellCenter),
     }),
   );
   tool("url_to_coordinates", "URL座標変換ツール", { url }, (p) => {
@@ -116,7 +118,7 @@ export function server(db, origin, guard) {
   );
   tool(
     "calculate_paint",
-    "ペイント量計算ツール",
+    "ペイント量計算ツール（requiredPx は両端を除く区間の見積もり。塗り済み分は未反映）",
     {
       ...pair,
       width: z.number().int().positive().default(5),
@@ -133,7 +135,7 @@ export function server(db, origin, guard) {
   );
   tool(
     "estimate_finish",
-    "完成予定日計算",
+    "完成予定日計算（人数は1人あたり100px/42分で換算）",
     {
       date1: z.string(),
       remaining1: z.number().int().nonnegative(),
@@ -175,7 +177,7 @@ export function server(db, origin, guard) {
     color: swatch.optional(),
     edgeColor: swatch.optional(),
   };
-  tool("generate_road", "道路作図・プレビュー・ダウンロード", road, (p) => {
+  tool("generate_road", "道路作図・プレビュー・ダウンロード（paintedPx は非透明画素数。overlay.tooLarge は要分割、clipped は緯度範囲外）", road, (p) => {
     const { spec, params } = prepareDrawing(p);
     const { template: file, paintedPx } = generateRoadWithStats(params),
       base = origin + "/api/road?spec=" + spec;
@@ -183,6 +185,7 @@ export function server(db, origin, guard) {
       width: file.image.width,
       height: file.image.height,
       paintedPx,
+      overlay: overlayInfo(file),
       bounds: file.bounds,
       preview: base + "&format=png",
       download: base,
@@ -246,11 +249,15 @@ export function server(db, origin, guard) {
     "get_template",
     "テンプレート取得",
     { id: z.string().regex(/^[a-zA-Z0-9_-]{16}$/) },
-    async (p) => ({
-      source: await get(db, p.id),
-      download: origin + "/api/templates/" + p.id,
-      resources: ["png", "file"].map((f) => "road://shared/" + p.id + "/" + f),
-    }),
+    async (p) => {
+      const source = await get(db, p.id);
+      return {
+        source,
+        overlay: overlayInfo(JSON.parse(source)),
+        download: origin + "/api/templates/" + p.id + "?download=1",
+        resources: ["png", "file"].map((f) => "road://shared/" + p.id + "/" + f),
+      };
+    },
   );
   const submission = {
     source: z.string().max(LIMIT),
@@ -266,7 +273,7 @@ export function server(db, origin, guard) {
       const original = submissionSource(p.source);
       const source = p.hideLocation ? await neutralSource(original) : original;
       const id = await share(db, source, p.requestKey, true);
-      return { id, url: origin + "/junctionTemplates?id=" + id };
+      return { id, url: origin + "/junctionTemplates?id=" + id, overlay: overlayInfo(JSON.parse(source)) };
     },
     false,
   );
@@ -276,8 +283,9 @@ export function server(db, origin, guard) {
     submission,
     async (p) => {
       await guard(false, p.turnstileToken);
-      const id = await share(db, submissionSource(p.source), p.requestKey);
-      return { id, url: origin + "/junctionTemplates?id=" + id };
+      const source = submissionSource(p.source);
+      const id = await share(db, source, p.requestKey);
+      return { id, url: origin + "/junctionTemplates?id=" + id, overlay: overlayInfo(JSON.parse(source)) };
     },
     false,
   );

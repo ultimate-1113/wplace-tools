@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { LIMIT } from "../template.js";
+import { toPixelCenterURL } from "../world.js";
+import { roadUrlToWplaceUrl } from "../map-tools.js";
 const host = process.env.TEST_ORIGIN || "http://127.0.0.1:8788";
 assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(new URL(host).hostname));
 async function rpc(method, params) {
@@ -24,6 +26,21 @@ async function call(name, args) {
   return r.structuredContent;
 }
 const url = "https://wplace.live/?lat=0&lng=0";
+const mapUrl = "https://wplace.live/?lat=25.1662077952603&lng=137.17010709052732";
+for (const zoom of [0, 17.5, 22]) {
+  const result = await call("convert_map_url", { url: mapUrl, cellCenter: true, zoom });
+  assert.deepEqual(result.urls, [roadUrlToWplaceUrl(mapUrl, zoom, true)]);
+}
+for (const zoom of [-1, 22.1]) {
+  const result = await rpc("tools/call", { name: "convert_map_url", arguments: { url: mapUrl, zoom } });
+  assert.ok(result.isError);
+}
+for (const dx of [4093, 4094]) {
+  const line = await call("generate_road", { kind: "line", start: url,
+    end: toPixelCenterURL(1024000 + dx, 1024000), width: 3, edge: 1 });
+  assert.equal(line.overlay.width, dx + 3);
+  assert.equal(line.overlay.tooLarge, dx === 4094);
+}
 assert.ok((await rpc("tools/list", {})).tools.length >= 9);
 assert.equal((await call("url_to_coordinates", { url })).worldX, 1024000);
 const start = "https://wplace.live/?lat=25.163980434496008&lng=61.171962559277304&zoom=15&select=1";
@@ -69,6 +86,7 @@ assert.equal(png.contents[0].mimeType, "image/png");
 const source = await (await fetch(road.download)).text();
 const args = { requestKey: crypto.randomUUID(), source };
 const first = await call("share_template", args);
+assert.deepEqual(first.overlay, road.overlay);
 assert.match(first.id, /^[A-Za-z0-9_-]{16}$/);
 assert.deepEqual(await call("share_template", { ...args, requestKey: crypto.randomUUID() }), first);
 assert.deepEqual(await call("share_template", args), first);
@@ -78,6 +96,7 @@ assert.ok(
 );
 const padded = source + " ".repeat(LIMIT - Buffer.byteLength(source));
 const published = await call("upload_template", { source, requestKey: crypto.randomUUID() });
+assert.deepEqual(published.overlay, road.overlay);
 assert.notEqual(published.id, first.id);
 const posted = await fetch(host + "/api/templates?listed=1", {
   method: "POST", body: source, headers: { "Idempotency-Key": crypto.randomUUID() },
@@ -89,6 +108,11 @@ const official = (await call("list_templates", {})).templates.find(t => t.offici
 assert.equal(official.id, "irJkh26b4BwCLtlQ");
 assert.equal((await fetch(host + "/api/templates/official-roundabout")).status, 404);
 const saved = await call("get_template", { id: official.id });
+assert.equal(saved.overlay.width, 97);
+const attachment = await fetch(saved.download);
+assert.match(attachment.headers.get("content-disposition"), /^attachment;.*\.wplace/i);
+assert.equal(await attachment.text(), saved.source);
+assert.equal((await fetch(host + "/api/templates/" + official.id)).headers.get("content-disposition"), null);
 const filtered = await call("list_templates", { q: "ラウンド", official: true, limit: 1 });
 assert.deepEqual(filtered.templates, [official]);
 const head = await call("list_templates", { limit: 1 });

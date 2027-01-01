@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { crc32 } from "node:zlib";
-import { LIMIT, parseTemplate } from "../template.js";
+import { LIMIT, parseTemplate, prepareTemplate } from "../template.js";
 import { generateRoad } from "../road.js";
 import { placeTemplate } from "../placement.js";
 import { SCALE, toWplaceURL } from "../utils.js";
@@ -29,6 +29,45 @@ test("official RGBA template and non-square indexed road round-trip unchanged", 
   assert.deepEqual(parseTemplate(source), official);
   assert.notEqual(road.image.width, road.image.height);
   assert.deepEqual(parseTemplate(JSON.stringify(road)), road);
+});
+
+test("new exports repair metadata deterministically without changing the original", async () => {
+  assert.equal(await prepareTemplate(official), official);
+  const missing = { ...official, name: "\u3000 " };
+  delete missing.id;
+  const input = parseTemplate(JSON.stringify(missing));
+  const output = await prepareTemplate(input);
+  assert.deepEqual(input, missing);
+  assert.ok(output.name.trim());
+  assert.match(output.id, /^[0-9a-f-]{36}$/);
+  assert.equal(await prepareTemplate(output), output);
+  for (const id of ["", 12, null])
+    assert.deepEqual(await prepareTemplate({ id, ...input }), output);
+  assert.notEqual((await prepareTemplate({ ...input, name: "Another" })).id, output.id);
+  assert.ok((await prepareTemplate({ ...input, name: undefined })).name.trim());
+  for (const opacity of [-0.1, 1.1]) {
+    const original = { ...official, opacity };
+    assert.deepEqual(parseTemplate(JSON.stringify(original)), original);
+    await assert.rejects(prepareTemplate(original), /opacity/);
+  }
+  for (const opacity of [0, 1])
+    assert.equal((await prepareTemplate({ ...official, opacity })).opacity, opacity);
+});
+
+test("bare Base64 is normalized only for PNG, with the same PNG checks", async () => {
+  const dataUrl = official.image.dataUrl.split(",")[1];
+  const input = withImage(official, { dataUrl });
+  assert.deepEqual(parseTemplate(input), official);
+  assert.deepEqual(await prepareTemplate(JSON.parse(input)), official);
+  const unpadded = dataUrl.replace(/=+$/, "");
+  assert.equal(parseTemplate(withImage(official, { dataUrl: unpadded })).image.dataUrl, prefix + unpadded);
+  for (const value of [dataUrl.slice(0, 60), "/9j/AA==", "data:image/webp;base64," + dataUrl])
+    assert.throws(() => parseTemplate(withImage(official, { dataUrl: value })), /PNG/);
+});
+
+test("HQ canvas files are not treated as world map overlays", () => {
+  for (const fields of [{ canvas: { type: "headquarters" } }, { id: "personal-hq:1:1:-1" }])
+    assert.throws(() => parseTemplate(JSON.stringify({ ...official, ...fields })), /HQ/);
 });
 
 test("repositioning the official template can touch either map corner", () => {
@@ -95,7 +134,7 @@ test("declared dimensions must be positive integers matching both PNG axes", () 
   }
 });
 
-test("only PNG data URLs with valid Base64 syntax are accepted", () => {
+test("PNG data URLs must use valid Base64 syntax", () => {
   const url = official.image.dataUrl;
   for (const dataUrl of [
     null,

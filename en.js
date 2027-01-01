@@ -59,6 +59,14 @@ const labels = {
 
   "変換モード": "Conversion mode",
   "地図 → 現地": "Road map → Location",
+  "地図 → 現地（マス中心）": "Road map → Location (cell center)",
+  "現地 → 地図（マス中心）": "Location → Road map (cell center)",
+  "ズーム値は0～22で指定してください": "Enter a zoom level from 0 to 22.",
+  "タイル境界では、wplace の画素情報と共有位置が異なる場合があります。ここでは共有位置を表示します。": "At tile boundaries, Wplace pixel information may differ from the shared location. The shared location is shown here.",
+  "wplaceでマスの中心を選択": "Select the cell center on Wplace",
+  "残りペイント数は整数で入力してください。3桁ごとの区切りには「,」「.」または空白が使えます。": "Enter whole numbers for remaining paint. You can separate groups of three digits with a comma, period or space.",
+  "1人あたり100px/42分を目安にしています。": "Assumes 100 px per painter every 42 minutes.",
+  "両端を除いた区間の見積もりです。現地の塗り済み分は差し引きません。": "Excludes both endpoints. Already painted pixels are not deducted.",
   "現地 → 地図": "Location → Road map",
   "ズーム値": "Zoom level",
   "URL を入力": "Enter a URL",
@@ -212,6 +220,27 @@ const labels = {
   "拡大": "Zoom in",
   "合成を確定": "Apply merge",
   "編集に戻る": "Back to editing",
+  "原本を保存": "Save original",
+  "原本のみ保存できます。": "Only the original can be saved.",
+  "保存用に不足した ID・名前を補いました。": "Missing ID or name filled in for download.",
+  "本家の配置上限を超えています。編集・集計から mod4000 で分割してください。": "This exceeds the Wplace overlay limit. Split it by mod4000 in the editor.",
+  "本家では緯度 ±85° を超えた部分が縮みます。設置地点を調整してください。": "Wplace compresses overlays beyond ±85° latitude. Adjust the placement.",
+  "未設置です。設置地点を指定すると位置が保存されます。": "Not placed yet. Set a location to save the position.",
+  "解放済みの色は取得できないため、全色で試算します。": "Your unlocked colors are unavailable. This estimate uses all colors.",
+  "使用色に候補外の色があります。本家では別の色に変換されます。": "Some colors are not in the allowed palette. Wplace will replace them.",
+  "使用色をテンプレートの候補に追加": "Add used colors to the template palette",
+  "本家の表示を確認": "Preview in Wplace colors",
+  "表示どおりに変換": "Apply preview",
+  "配置サイズで編集": "Edit at map size",
+  "原寸で編集中です。配置サイズに変換すると元の PNG が置き換わります。": "Editing at original size. Converting to map size replaces the embedded PNG.",
+  "本家と同じ方向で線を補間": "Match Wplace line drawing",
+  "Studio の透明度判定で合成（α128 以上）": "Use Studio opacity threshold (alpha ≥ 128)",
+  "原寸で配置": "Use original size",
+  "分割する画像": "Image to split",
+  "配置サイズ（元の色）": "Map size, original colors",
+  "配置サイズ（本家の色に変換後）": "Map size, Wplace colors",
+  "原寸（元の色）": "Original size and colors",
+  "ディザリングによる色の変化を避けるには、全体を本家の色に変換してから分割してください。": "To preserve dithering across boundaries, convert the full image to Wplace colors before splitting.",
   "編集キャンバス": "Editing canvas",
   "左上 (0, 0)": "Top left (0, 0)",
   "左90°": "90° left",
@@ -250,8 +279,8 @@ const labels = {
   "追加画像を拡大": "Zoom in on added image",
   "合成プレビュー": "Preview merge",
   "追加画像を外す": "Remove added image",
-  "合成・分割は北西端を世界 px に四捨五入し、等倍で配置します。透明は透過し、半透明は混色しません。確定後に次の画像を追加できます。":
-    "Merge and split round the northwest corner to the nearest world pixel without scaling. Transparent pixels show through. Partly transparent colors are not blended. Apply the merge before adding another image.",
+  "bounds で配置すると両方の画像を地図上のサイズに合わせます。その他の合成は原寸です。透明は透過し、半透明は混色しません。確定後に次の画像を追加できます。":
+    "Placement by bounds uses both images at map size. Other merge modes use original sizes. Transparent pixels show through. Partly transparent colors are not blended. Apply the merge before adding another image.",
   "差分・線の途切れ・幅の検査": "Changes, gaps and width",
   "読込時との差分": "Compare with original",
   "途切れを検査": "Check for gaps",
@@ -393,6 +422,9 @@ const labels = {
   "PNG の色番号が不正です": "Invalid PNG color index.",
   "PNG を含む .wplace の上限は 1.5 MB です": "The .wplace file including the PNG cannot exceed 1.5 MB.",
   "PNG ファイルを選択してください": "Select a PNG file.",
+  "HQ などの専用キャンバスには対応していません。世界地図用の .wplace を選択してください": "HQ and other special canvases are not supported. Choose a world map .wplace file.",
+  "このツールは PNG 画像を含む .wplace のみに対応しています": "Only .wplace files with a PNG image are supported.",
+  "不透明度（opacity）は 0～1 の範囲で指定してください": "Set opacity to a value from 0 to 1.",
   "処理に失敗しました。時間をおいて再試行してください": "The request failed. Try again later.",
   "送信元を確認できません": "Could not verify the request origin.",
   "ページの指定を確認してください": "Check the page number.",
@@ -490,6 +522,8 @@ function editorText(text) {
 
 function translate(text, element) {
   if (labels[text]) return labels[text];
+  if (text.startsWith("本家の表示サイズ: ")) return text.replace("本家の表示サイズ: ", "Wplace size: ");
+  if (text.startsWith("本家の表示: ")) return text.replace("本家の表示: ", "Wplace: ").replace("途切れ候補 ", "Possible gaps: ");
   if (text.startsWith("wplace ") && labels[text.slice(7)])
     return "wplace " + labels[text.slice(7)];
   if (text.endsWith("を開く") && labels[text.slice(0, -3)])

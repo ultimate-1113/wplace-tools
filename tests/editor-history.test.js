@@ -36,7 +36,7 @@ if (process.env.EDITOR_BROWSER === "1") test("Chrome keeps the palette on moves 
     if (pathname === "/") return route.fulfill({ contentType: "text/html", body: `
       <!doctype html><style>canvas { display:block; width:408px; height:408px }</style>
       <div id="host"></div>` });
-    if (/^\/(editor(-[a-z]+)?|palette|template|utils|world)\.js$/.test(pathname))
+    if (/^\/(editor(-[a-z]+)?|overlay-(colors|geometry)|palette|template(-id)?|utils|world)\.js$/.test(pathname))
       return route.fulfill({ path: pathname.slice(1) });
     return route.abort();
   });

@@ -204,10 +204,10 @@ async function encode(frame, stats, maxBytes) {
   return dataUrl([...parts, chunk("IDAT", compressed), chunk("IEND", new Uint8Array())]);
 }
 
-export async function toTemplate(template, frame, stats, partName, merged = false) {
+export async function toTemplate(template, frame, stats, partName, merged = false, footprint) {
   const { width, height } = frame;
   const preserve = !merged && !partName && sameRect(frame, rectOf(template));
-  const bounds = preserve ? template.bounds : boundsOf(frame);
+  const bounds = footprint ? boundsOf(footprint) : preserve ? template.bounds : boundsOf(frame);
   const image = { ...template.image, width, height, dataUrl: prefix };
   const next = { ...template, image, bounds };
   if (partName) {
@@ -397,7 +397,8 @@ async function decode(bytes, rect, signal) {
   const rows = await inflate(parts, size, signal);
   signal?.throwIfAborted();
   const pixels = new Uint32Array(width * height);
-  const scale = n => depth === 8 ? n : Math.round(n * 255 / max);
+  // Match Wplace's PNG decoder, but compare tRNS keys at full precision first.
+  const scale = n => depth === 16 ? n >>> 8 : depth === 8 ? n : Math.round(n * 255 / max);
   let pos = 0;
   for (const [x0, y0, dx, dy] of passes) {
     if (x0 >= width) continue;
@@ -432,8 +433,7 @@ async function decode(bytes, rect, signal) {
           const first = sample(), second = gray ? first : sample(), third = gray ? first : sample();
           const transparent = key[0] === first && (gray || (key[1] === second && key[2] === third));
           const opacity = type >= 4 ? sample() : transparent ? 0 : max;
-          // Preserve the transparent/partial/opaque classes when reducing 16-bit samples.
-          a = opacity === 0 ? 0 : opacity === max ? 255 : Math.max(1, Math.min(254, scale(opacity)));
+          a = scale(opacity);
           r = scale(first);
           g = scale(second);
           b = scale(third);
@@ -484,8 +484,9 @@ export async function importPng(file) {
   const width = view.getUint32(16), height = view.getUint32(20);
   checkSize(width, height);
   const rect = { x: SCALE / 2 - Math.floor(width / 2), y: SCALE / 2 - Math.floor(height / 2), width, height };
+  const name = file.name.replace(/\.png$/i, "");
   const template = parseTemplate(JSON.stringify({
-    id: crypto.randomUUID(), schemaVersion: "1", name: file.name.replace(/\.png$/i, "") || "PNG",
+    id: crypto.randomUUID(), schemaVersion: "1", name: name.trim() ? name : "PNG",
     image: { width, height, dataUrl: dataUrl([bytes]) }, bounds: boundsOf(rect),
     opacity: 1, colorMetric: "lab", dithering: false, useLegacyColors: false,
     colorPaletteMode: "all", order: 0, locked: false, hasPlaced: true, visible: true,

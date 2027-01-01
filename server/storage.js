@@ -1,4 +1,4 @@
-import { parseTemplate } from "../template.js";
+import { checkedSource, prepareTemplate } from "../template.js";
 import { checkUploadPng } from "../editor-png.js";
 import { digest, hash, HttpError } from "./http.js";
 import { decodeJSON, encodeJSON } from "./encoding.js";
@@ -101,7 +101,10 @@ export async function share(db, source, key, listed = false, ownerId = null) {
     throw new HttpError(400, "再送キーを指定してください");
   let t;
   try {
-    t = parseTemplate(source);
+    const input = JSON.parse(checkedSource(source));
+    t = await prepareTemplate(input);
+    // Existing share IDs and retry keys depend on the exact submitted bytes.
+    if (t !== input) source = checkedSource(JSON.stringify(t));
     await checkUploadPng(t.image);
   } catch (error) {
     throw new HttpError(400, error instanceof SyntaxError ? ".wplace 形式を確認してください" : error.message);

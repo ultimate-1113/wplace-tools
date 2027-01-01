@@ -102,6 +102,9 @@ function toLocal(px, py, modSize) {
 
 // ===== wplace URL 生成 =====
 function toWplaceURL(worldX, worldY, zoom = 18) {
+  if (!Number.isFinite(zoom) || zoom < 0 || zoom > 22) {
+    throw new RangeError("ズーム値は0～22で指定してください");
+  }
   const { lat, lng } = worldToLatLng(worldX, worldY);
   return `https://wplace.live/?lat=${lat}&lng=${lng}&zoom=${zoom}`;
 }

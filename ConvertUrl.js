@@ -5,6 +5,7 @@ const form = document.getElementById('convert-form');
 
 setupCalculator(form, "変換エラー: ", () => {
   const mode = document.getElementById('modeSelect').value;
+  const cellCenter = mode.endsWith("-center");
   const urlStr = document.getElementById('urlInput').value.trim();
   const zoom = document.getElementById('zoomInput').valueAsNumber;
   const zoomVal = Number.isFinite(zoom) ? zoom : 20;
@@ -35,8 +36,8 @@ setupCalculator(form, "変換エラー: ", () => {
   link2.textContent = "";
 
   // ===== 順方向：洋上 → 現地 =====
-  if (mode === "forward") {
-    const outUrl = roadUrlToWplaceUrl(urlStr, zoomVal);
+  if (mode.startsWith("forward")) {
+    const outUrl = roadUrlToWplaceUrl(urlStr, zoomVal, cellCenter);
     const { lat: OL, lng: OG } = parseWplaceURL(outUrl);
 
     singleBox.hidden = false;
@@ -58,7 +59,7 @@ setupCalculator(form, "変換エラー: ", () => {
 
   // ===== 逆方向：現地 → 洋上 =====
   else {
-    const results = wplaceUrlToRoadUrls(urlStr, zoomVal);
+    const results = wplaceUrlToRoadUrls(urlStr, zoomVal, cellCenter);
     document.getElementById('resultTitle').textContent = "変換結果（現地 → 地図）";
 
     // ---- 候補が1件の場合：既存の1枠表示 ----

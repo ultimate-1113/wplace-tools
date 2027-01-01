@@ -21,6 +21,13 @@ export function panel(container) {
         <strong data-id="total"></strong>
       </div>
       <p data-id="notice"></p>
+      <p data-id="paletteWarning" class="we-error" role="status"></p>
+      <button type="button" data-id="allowColors" hidden>使用色をテンプレートの候補に追加</button>
+      <div class="we-row">
+        <button type="button" data-id="inspectOverlay">本家の表示を確認</button>
+        <button type="button" data-id="resize" hidden>配置サイズで編集</button>
+      </div>
+      <p data-id="scaleHint"></p>
       <div class="we-row">
         <select data-id="tool" aria-label="作図ツール">
           <option value="pen">ペン</option><option value="line">直線</option>
@@ -34,6 +41,7 @@ export function panel(container) {
         </select>
       </div>
       <label class="we-row">描画・置換先 <select data-id="color"></select></label>
+      <label><input type="checkbox" data-id="wplaceLine">本家と同じ方向で線を補間</label>
       <div class="we-row">
         <button type="button" data-id="undo">元に戻す</button>
         <button type="button" data-id="redo">やり直す</button>
@@ -46,6 +54,7 @@ export function panel(container) {
       <div data-id="mode" class="we-row we-mode" hidden>
         <span data-id="description"></span>
         <button type="button" data-id="confirm" hidden>合成を確定</button>
+        <button type="button" data-id="applyOverlay" hidden>表示どおりに変換</button>
         <button type="button" data-id="back">編集に戻る</button>
       </div>
       <canvas data-id="canvas" aria-label="編集キャンバス" tabindex="0"></canvas>
@@ -86,6 +95,7 @@ export function panel(container) {
           <div class="we-row">
             <select data-id="align" aria-label="合成位置">
               <option value="bounds">bounds で配置</option>
+              <option value="source">原寸で配置</option>
               <option value="relative">左上から相対配置</option>
               <option value="anchor">接続点を重ねる</option>
             </select>
@@ -94,6 +104,7 @@ export function panel(container) {
               <option value="below">元画像を優先</option>
             </select>
           </div>
+          <label><input type="checkbox" data-id="studioAlpha">Studio の透明度判定で合成（α128 以上）</label>
           <div data-id="relative" class="we-row" hidden>
             <label>右へ X <input type="number" data-id="dx" value="0"></label>
             <label>下へ Y <input type="number" data-id="dy" value="0"></label>
@@ -125,7 +136,7 @@ export function panel(container) {
             <button type="button" data-id="discard">追加画像を外す</button>
           </div>
         </div>
-        <p>合成・分割は北西端を世界 px に四捨五入し、等倍で配置します。透明は透過し、半透明は混色しません。確定後に次の画像を追加できます。</p>
+        <p>bounds で配置すると両方の画像を地図上のサイズに合わせます。その他の合成は原寸です。透明は透過し、半透明は混色しません。確定後に次の画像を追加できます。</p>
       </details>
       <details>
         <summary>差分・線の途切れ・幅の検査</summary>
@@ -144,6 +155,14 @@ export function panel(container) {
       </details>
       <details>
         <summary>PNG 保存・境界で分割</summary>
+        <label>分割する画像
+          <select data-id="splitMode">
+            <option value="map">配置サイズ（元の色）</option>
+            <option value="overlay">配置サイズ（本家の色に変換後）</option>
+            <option value="source">原寸（元の色）</option>
+          </select>
+        </label>
+        <p data-id="ditherHint" hidden>ディザリングによる色の変化を避けるには、全体を本家の色に変換してから分割してください。</p>
         <div class="we-row">
           <a data-id="png" download>PNG を保存</a>
           <select data-id="mod" aria-label="分割単位">
