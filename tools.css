@@ -17,7 +17,8 @@ h2 { font-size: 1.15rem; margin-bottom: .9rem; }
 h3 { font-size: .93rem; margin-bottom: .5rem; }
 .field { min-width: 0; margin-block-end: 1rem; }
 label { display: block; margin-bottom: .35rem; font-size: .92rem; font-weight: bold; }
-input,select,button { font: inherit; min-height: 44px; }
+input,select,button { min-height: 44px; }
+input,select,button:where(:not(.menu-btn)) { font: inherit; }
 input,select {
   width: 100%;
   min-width: 0;
